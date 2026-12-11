@@ -1,0 +1,242 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"log/slog"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/gstenzel/nextcloud_mcp/internal/identity"
+	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
+	"github.com/gstenzel/nextcloud_mcp/internal/observability"
+	"github.com/gstenzel/nextcloud_mcp/internal/tool"
+)
+
+const maxToolOutput = 256 << 10
+
+type principalKey struct{}
+type loadSession func(context.Context, identity.Principal) (*nextcloud.Session, error)
+
+type compiledTool struct {
+	definition    tool.Definition
+	input, output *jsonschema.Resolved
+}
+
+type mcpRuntime struct {
+	policy *policy
+	load   loadSession
+	base   string
+	log    *slog.Logger
+	tools  []compiledTool
+	mu     sync.Mutex
+	state  *policySnapshot
+	server *mcp.Server
+}
+
+func newMCP(p *policy, load loadSession, base string, log *slog.Logger) (*mcpRuntime, error) {
+	r := &mcpRuntime{policy: p, load: load, base: base, log: log, tools: []compiledTool{}}
+	for _, def := range p.defs {
+		input, err := def.InputSchema.Resolve(nil)
+		if err != nil {
+			return nil, err
+		}
+		output, err := def.OutputSchema.Resolve(nil)
+		if err != nil {
+			return nil, err
+		}
+		r.tools = append(r.tools, compiledTool{definition: def, input: input, output: output})
+	}
+	return r, nil
+}
+
+func (r *mcpRuntime) handler() http.Handler {
+	return mcp.NewStreamableHTTPHandler(r.getServer, &mcp.StreamableHTTPOptions{
+		Stateless:                    true,
+		JSONResponse:                 true,
+		PropagateRequestCancellation: true,
+		MaxRequestBodyBytes:          2 << 20,
+		Logger:                       slog.New(slog.DiscardHandler),
+	})
+}
+
+func (r *mcpRuntime) getServer(_ *http.Request) *mcp.Server {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current := r.policy.state.Load()
+	// Admission precedes reading the HTTP body. A slow body can outlive the
+	// snapshot; never reuse an expired or disabled discovery catalog.
+	if current == r.state && r.server != nil && current != nil &&
+		r.policy.gate.Load().enabled && r.policy.now().Before(current.expires) {
+		return r.server
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "nc-mcp", Version: "0.2.0"}, &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+	})
+	server.AddReceivingMiddleware(r.logMethods)
+	for _, item := range r.tools {
+		def := item.definition
+		if !r.policy.allowed(current, def.Name) {
+			continue
+		}
+		openWorld := true
+		server.AddTool(&mcp.Tool{
+			Name: def.Name, Description: def.Description,
+			InputSchema: def.InputSchema, OutputSchema: def.OutputSchema,
+			Annotations: &mcp.ToolAnnotations{
+				DestructiveHint: &def.Destructive, ReadOnlyHint: def.ReadOnly,
+				IdempotentHint: def.Idempotent, OpenWorldHint: &openWorld,
+			},
+		}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return r.call(ctx, item, req.Params.Arguments), nil
+		})
+	}
+	r.state, r.server = current, server
+	return server
+}
+
+func (r *mcpRuntime) call(ctx context.Context, item compiledTool, raw json.RawMessage) (result *mcp.CallToolResult) {
+	started := time.Now()
+	def := item.definition
+	principal, ok := ctx.Value(principalKey{}).(identity.Principal)
+	code := nextcloud.Forbidden
+	var status atomic.Int32
+	allowed := ok && principal.Account != "" && principal.ClientID != ""
+	if allowed {
+		if err := r.policy.require(ctx, def.Name, principal.ClientID); err != nil {
+			code = nextcloud.ErrorCode(err)
+			allowed = false
+		}
+	}
+	defer func() {
+		level := slog.LevelInfo
+		if code != "" {
+			level = slog.LevelWarn
+		}
+		r.log.Log(ctx, level, "tool call", "tool", def.Name,
+			"request_id", observability.RequestID(ctx), "allowed", allowed,
+			"upstream_status", status.Load(), "duration_ms", time.Since(started).Milliseconds(), "code", string(code))
+	}()
+	if !allowed {
+		return toolError(code)
+	}
+	code = nextcloud.Unavailable
+
+	if len(raw) == 0 {
+		raw = json.RawMessage("{}")
+	}
+	var arguments map[string]any
+	if err := jsonv2.Unmarshal(raw, &arguments); err != nil || arguments == nil || item.input.Validate(arguments) != nil {
+		code = nextcloud.InvalidArgument
+		return toolError(code)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+
+	// Bind AppAPI credentials only after domain validation. The verified subject
+	// is the sole source of the downstream user context.
+	var once sync.Once
+	var upstream *nextcloud.Session
+	var openErr error
+	session := &nextcloud.Session{
+		UserID:  principal.Account,
+		BaseURL: r.base,
+		Request: func(ctx context.Context, req nextcloud.Request) (nextcloud.Response, error) {
+			if err := r.policy.require(ctx, def.Name, principal.ClientID); err != nil {
+				return nextcloud.Response{}, err
+			}
+			once.Do(func() {
+				upstream, openErr = r.load(ctx, principal)
+			})
+			if openErr != nil {
+				return nextcloud.Response{}, openErr
+			}
+			resp, err := upstream.Request(ctx, req)
+			status.Store(int32(resp.Status))
+			return resp, err
+		},
+	}
+	out, err := def.Handle(ctx, session, raw)
+	if err != nil {
+		code = nextcloud.ErrorCode(err)
+		return toolError(code)
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		code = nextcloud.Unavailable
+		return toolError(code)
+	}
+	if len(data) > maxToolOutput {
+		code = nextcloud.SizeLimit
+		return toolError(code)
+	}
+	var structured map[string]any
+	if err := jsonv2.Unmarshal(data, &structured); err != nil ||
+		structured == nil || item.output.Validate(structured) != nil {
+		code = nextcloud.Unavailable
+		return toolError(code)
+	}
+	code = ""
+	return &mcp.CallToolResult{
+		StructuredContent: json.RawMessage(data),
+		Content:           []mcp.Content{&mcp.TextContent{Text: string(data)}},
+	}
+}
+
+func (r *mcpRuntime) logMethods(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (result mcp.Result, err error) {
+		started := time.Now()
+		defer func() {
+			// SDK handlers run in their own goroutines, outside net/http's panic
+			// recovery. Do not let a handler panic crash the process or print
+			// sensitive data through a panic value/stack to the container log.
+			panicked := recover() != nil
+			if panicked {
+				result = nil
+				err = errors.New("internal_error")
+			}
+			failed := err != nil
+			if out, ok := result.(*mcp.CallToolResult); ok && out != nil {
+				failed = failed || out.IsError
+			}
+			level := slog.LevelInfo
+			if failed {
+				level = slog.LevelWarn
+			}
+			if panicked {
+				level = slog.LevelError
+			}
+			// Method names are also untrusted input. Report only known protocol
+			// operations; never serialize request parameters, results, or errors.
+			switch method {
+			case "initialize", "notifications/initialized", "ping", "tools/list", "tools/call":
+			default:
+				method = "other"
+			}
+			attrs := []any{"method", method, "failed", failed,
+				"request_id", observability.RequestID(ctx), "duration_ms", time.Since(started).Milliseconds()}
+			if panicked {
+				attrs = append(attrs, "code", "handler_panic")
+			}
+			if out, ok := result.(*mcp.ListToolsResult); ok && out != nil {
+				attrs = append(attrs, "listed_tools", len(out.Tools))
+			}
+			r.log.Log(ctx, level, "MCP request", attrs...)
+		}()
+		return next(ctx, method, req)
+	}
+}
+
+func toolError(code nextcloud.Error) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{&mcp.TextContent{Text: code.Error()}},
+	}
+}

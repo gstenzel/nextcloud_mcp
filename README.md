@@ -1,0 +1,161 @@
+# Nextcloud MCP
+
+Connect MCP clients such as ChatGPT to your Nextcloud files, mail, calendars, tasks and Collectives. This Go External App (ExApp) uses Nextcloud for authentication, user access and administrator settings. Administrators decide which OAuth clients may connect and which individual tools are available.
+
+The server runs as one stateless process or container. It uses AppAPI and the Nextcloud **OpenID Connect Provider** app, serves Streamable HTTP at `/mcp`, and has no separate database, user-token store, account-linking page or administrator account. It is independent of Context Agent and does not contact Authentik. Your Nextcloud instance can continue to use its existing login or SSO configuration.
+
+**Release status:** `0.2.0` is unreleased. GitHub Actions checks the code and builds container images at `ghcr.io/gstenzel/nextcloud_mcp`. The `main` tag tracks successful development builds; `latest` is published with stable version tags. Use a version tag or digest for reproducible deployments. Fresh-installation acceptance and App Store publication remain open. See the [release checklist](docs/release.md).
+
+## Getting started
+
+1. Prepare Nextcloud 35 with AppAPI and [OpenID Connect Provider (`oidc`, H2CK/oidc)](https://github.com/H2CK/oidc). The implementation's provider reference is [version 2.6.5](https://github.com/H2CK/oidc/tree/2.6.5).
+2. Register an OAuth client in the provider and configure JWT access tokens, PKCE, the client's exact redirect URIs and the public MCP resource URL.
+3. Build and run the ExApp, then register it with AppAPI. The [setup and test guide](exapp/README.md) provides the commands for a local process or a manually managed container.
+4. Open **`/settings/admin/declarative_settings`** in Nextcloud as an administrator. Under **Nextcloud MCP**, enter the allowed OAuth client IDs and enable the tools you want to expose.
+5. Connect your MCP client to the public MCP URL, sign in through Nextcloud, and reload the client's tool list whenever the enabled tools change.
+
+The built-in Nextcloud `oauth2` app and the `user_oidc` login app do not provide the token contract required here. The `oidc` **provider** issues the JWT access tokens; the MCP client handles OAuth authorization and refresh. The Go server does not need that client's secret.
+
+## Deployment
+
+The minimal deployment is Nextcloud with the two required apps and one Go process. AppAPI's `manual-install` deploy-daemon entry is a configuration record pointing at that process; it does not require another daemon container. Nextcloud must be able to reach the ExApp for lifecycle callbacks and proxy requests, and the ExApp must be able to reach Nextcloud.
+
+The [Kubernetes examples](deploy/) use one stateless replica, a Service, a ConfigMap and an AppAPI Secret. They require no database or persistent volume. Use them for a deployment managed by Argo or another Kubernetes deployment tool, registered with AppAPI as `manual-install`. The example uses `ghcr.io/gstenzel/nextcloud_mcp:main`; pin a published version or digest for production and configure network access for your installation.
+
+The image also contains the optional FRP client for a managed HaRP deployment. HaRP supplies its transport configuration, and the application uses an ephemeral Unix socket under `/tmp`. That path needs a writable temporary filesystem when the container root filesystem is read-only. Choose one owner for deployment lifecycle: either your deployment tooling with manual AppAPI registration, or an AppAPI-managed deployment. The public image installation path will be verified separately before release.
+
+### Deployment configuration
+
+Start from [config.example.env](config.example.env). The server reads exported environment variables; it does not load dotenv files itself. In a managed deployment AppAPI supplies its standard `APP_*` values and `NEXTCLOUD_URL`; in a manual deployment supply them yourself and use the same registration secret on both sides.
+
+| Variable | Purpose / default |
+|---|---|
+| `NEXTCLOUD_URL` | Nextcloud base URL, including any installation subdirectory. HTTPS is required except for loopback development. |
+| `APP_SECRET` | AppAPI shared secret. In manual mode use the same securely generated value in the process and AppAPI registration. |
+| `APP_ID` | `nc_mcp`; must match the registered ExApp. |
+| `APP_VERSION` | `0.2.0`; keep it aligned with the manifest and registration. |
+| `APP_HOST`, `APP_PORT` | Bind address and port for manual TCP operation; defaults `0.0.0.0` and `8080`. |
+| `NCMCP_RESOURCE_URL` | Exact public HTTPS MCP URL, ending in `/mcp` without a trailing slash. It is also the required token audience. |
+| `NCMCP_OIDC_ISSUER` | Exact discovery `issuer`; defaults to the normalized Nextcloud base URL. |
+| `NCMCP_OIDC_DISCOVERY_URL` | Defaults to the Nextcloud base plus `/index.php/apps/oidc/openid-configuration`. |
+| `NCMCP_REQUIRED_SCOPES` | Comma-separated required scopes; defaults to `openid`. |
+| `NCMCP_LOG_LEVEL` | `debug`, `info`, `warn` or `error`; defaults to `info`. Logs are JSON on stdout. |
+
+For example, the canonical resource for a standard AppAPI proxy deployment is:
+
+```text
+https://cloud.example.org/index.php/apps/app_api/proxy/nc_mcp/mcp
+```
+
+Preserve the installation's URL prefix throughout OAuth configuration. Issuer, discovery endpoint and MCP resource URL serve different purposes and must not be interchanged. The server advertises its protected-resource metadata URL in the HTTP 401 challenge. Clients that also require an origin-root `/.well-known/...` URL may need a reverse-proxy rewrite; the app does not change ingress rules automatically.
+
+## Administration in Nextcloud
+
+Open **Settings → Administration → Declarative Settings → Nextcloud MCP**, at **`/settings/admin/declarative_settings`**. For an installation under a subdirectory, include that prefix. Installations without rewritten URLs may use `/index.php/settings/admin/declarative_settings`. The form appears when the ExApp is registered and enabled.
+
+| Setting | Meaning |
+|---|---|
+| Allowed OAuth client IDs (`oidc_client_ids`) | Comma-separated, exact client IDs registered in Nextcloud's OIDC provider. Enter IDs, not client secrets. An empty value denies every client. |
+| Enabled MCP tools (`tool_status`) | Individual tool switches. All tools start disabled; missing or newly introduced tools remain disabled. |
+
+Settings are stored in Nextcloud AppConfig. Each process caches them for up to two seconds and rechecks them before requests and upstream operations; applying changes also depends on the next settings fetch completing. No Go process restart is needed. If settings cannot be fetched after that lifetime, or the stored value is malformed, the server denies access rather than using an expired configuration. The client allowlist is administrator-managed; there is no environment-variable fallback.
+
+Tool selection is enforced for both `tools/list` and tool execution. A disabled tool cannot be called using an old cached tool name. Removing a client ID prevents subsequent MCP use by that client even while an already issued JWT is otherwise valid. An operation already dispatched before a setting was changed cannot be recalled.
+
+**After changing enabled tools, reload the tool list in ChatGPT's configuration for this app.** Changes in Nextcloud do not automatically refresh ChatGPT's cached tool list. Reconnect or start a fresh conversation if that client still shows an old list. This client-side refresh affects discovery; the server's restrictions apply independently.
+
+### Available tool areas
+
+The current selectable catalog contains read operations. Enable only the areas available on your instance and appropriate for your users; Mail and Collectives require their respective Nextcloud apps and user access. Calendar and task tools use Nextcloud's CalDAV service.
+
+| Area | Tools |
+|---|---|
+| Files | `files_list`, `files_stat`, `files_resolve_link`, `files_search`, `files_read_text`, `files_extract_text`, `files_download_chunk` |
+| Unified Search | `search_list_providers`, `search_query` |
+| Mail | `mail_list_accounts`, `mail_list_mailboxes`, `mail_list_messages`, `mail_get_message`, `mail_get_thread`, `mail_download_attachment` |
+| Calendar | `calendar_list`, `calendar_list_events`, `calendar_get_event` |
+| Tasks | `tasks_list_lists`, `tasks_list`, `tasks_get` |
+| Collectives | `collectives_list`, `collectives_list_pages`, `collectives_get_page`, `collectives_search_pages` |
+
+The source contains mutation adapters awaiting API write verification. Those tools are omitted from the admin form and remain unavailable even if a stored policy entry enables them. There is no Mail send tool or separate human-approval service.
+
+## Upgrading an existing ExApp deployment
+
+This update moves OAuth client IDs from the deployment environment into Nextcloud. Plan a short reconnect window: an empty Nextcloud allowlist denies connections.
+
+1. Update the process/container while retaining the same ExApp ID and AppAPI shared secret.
+2. Open `/settings/admin/declarative_settings`. If the client-ID field is missing, disable and re-enable the ExApp once through Nextcloud, or run the commands below. The enable callback registers the current form schema. Disabling and re-enabling preserves the existing `tool_status` values; do not unregister the app as an upgrade step.
+3. Enter the allowed IDs in **Nextcloud MCP**. Use the same exact IDs as the OIDC clients. Verify the previously enabled tools remain selected.
+4. Remove the obsolete `NCMCP_OIDC_CLIENT_IDS` variable from the deployment. It no longer authorizes any client.
+5. Wait at least two seconds, reconnect the MCP client if needed and reload its tool list. Confirm a permitted read tool succeeds and a disabled tool is rejected.
+
+Run these commands using your installation's normal `occ` invocation:
+
+```sh
+occ app_api:app:disable nc_mcp
+occ app_api:app:enable nc_mcp
+```
+
+No local token database needs to be migrated. Nextcloud remains the owner of the OAuth clients, grants and admin settings.
+
+## Logs and health
+
+The Go process writes structured JSON logs to stdout. The default `info` level provides operational events; use `debug` temporarily for additional diagnostics. The logging contract excludes credentials, bearer tokens, request/response bodies and tool arguments or results. Logs contain bounded operational metadata rather than document or message content. Changing `NCMCP_LOG_LEVEL` requires restarting the process; tool and client settings do not.
+
+For the example Kubernetes deployment or local container:
+
+```sh
+kubectl logs deployment/nc-mcp --container nc-mcp
+docker logs nc-mcp-local
+```
+
+Use the namespace or container name appropriate to your deployment. Collect and rotate these logs through your normal container logging system; the app does not create log files or require a volume. Optional FRP subprocess output is not forwarded because its errors can contain private transport configuration; the Go supervisor reports its lifecycle status.
+
+`GET /heartbeat` reports transport health. Liveness **and Service readiness** use this endpoint so Nextcloud can reach the process before registration and while the ExApp is disabled. `/readyz` is an enabled-state/configuration diagnostic and must not be used to exclude an unregistered or disabled process from the callback path.
+
+## Compatibility and limitations
+
+- **Authentication:** The server validates RS256 access JWTs with `typ=at+jwt`, the exact issuer and resource audience, the allowed client, the internal Nextcloud subject, required scopes and expiry. It delegates through AppAPI using that verified subject and does not forward the user's bearer token to downstream APIs. An AppAPI credential is required even on the public proxy routes.
+- **Revocation:** Local JWT validation does not immediately observe individual grant revocation or changes to users/groups. Choose short access-token lifetimes. Disabling the ExApp, removing a client ID or disabling a tool applies separately through the AppAPI/configuration checks.
+- **Documents and downloads:** Text extraction supports bounded DOCX, XLSX, PPTX and ODT archives up to 2 MiB compressed; it is not layout rendering or formula recalculation. PDF extraction is unavailable. Binary file downloads return base64 in chunks of at most 64 KiB, with ETag checks across chunks; the MCP client must consume or reconstruct the bytes.
+- **Search:** Unified Search currently permits the native Files provider only. Enabling `search_query` does not expose every installed search provider.
+- **Calendar/tasks:** Recurring events are returned as their stored resources without expanding every occurrence. Write operations remain gated.
+- **Mail:** Reads can populate Nextcloud Mail's caches. Timestamp-based pagination may skip messages sharing a boundary timestamp on affected upstream versions. Sending mail, moving messages and modifying flags are unavailable.
+- **Deployment:** The supplied example is a single replica. Other Nextcloud versions, optional app versions, multiple replicas and the chosen HaRP/proxy path need their own acceptance checks. Successful checks on one deployment do not cover every installation combination.
+
+## Container builds
+
+[GitHub Actions](https://github.com/gstenzel/nextcloud_mcp/actions) runs checks before building and publishing images to [GitHub Container Registry](https://github.com/gstenzel/nextcloud_mcp/pkgs/container/nextcloud_mcp). Published images target `linux/amd64` and `linux/arm64`.
+
+| Git ref | Container tags |
+|---|---|
+| `main` | `main`, `sha-<full commit SHA>` |
+| Stable version tag `vX.Y.Z` | `X.Y.Z`, `X.Y`, `latest`, `sha-<full commit SHA>` |
+| Prerelease tag `vX.Y.Z-rc.N` | `X.Y.Z-rc.N`, `sha-<full commit SHA>` |
+| Pull request | Build check only; no registry push |
+
+`latest` follows the most recently published stable version tag; development and prerelease builds do not update it. A manual workflow run can publish only from `main`. Publishing uses the workflow's short-lived `GITHUB_TOKEN`; maintainers do not need to configure a separate registry password. Before deploying a newly created package, confirm that its visibility is public and the selected image can be pulled anonymously.
+
+```sh
+docker pull ghcr.io/gstenzel/nextcloud_mcp:main
+```
+
+## Development and verification
+
+Use Go 1.27.5, matching `go.mod` and the container build. From the repository root:
+
+```sh
+go mod tidy -diff
+go vet -tags integration ./...
+go test -race ./...
+go build ./cmd/nc-mcp ./cmd/exapp-check
+docker build -t nc-mcp:local .
+```
+
+The [setup and test guide](exapp/README.md) covers real OAuth/PKCE, read-only MCP probes, changing policy and testing restart behavior. [Verification notes](docs/verification.md) separate local fixtures from live observations. [ADR 002](docs/adr-002-stateless-exapp.md) explains the authentication and state model. The [changelog](CHANGELOG.md) and [release checklist](docs/release.md) describe this release candidate and the remaining publication steps.
+
+## License and project links
+
+MIT, copyright 2026 Gerhard Stenzel and contributors. See [LICENSE](LICENSE).
+
+[Source repository](https://github.com/gstenzel/nextcloud_mcp) · [Issue tracker](https://github.com/gstenzel/nextcloud_mcp/issues) · [Nextcloud ExApp documentation](https://docs.nextcloud.com/server/stable/developer_manual/exapp_development/index.html)

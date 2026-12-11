@@ -1,0 +1,23 @@
+{
+  "id": "nc_mcp",
+  "name": "Nextcloud MCP",
+  "version": "0.2.0",
+  "secret": "REPLACE_WITH_THE_SAME_RANDOM_APP_SECRET_AS_THE_PROCESS",
+  "port": 8080,
+  "routes": [
+    {
+      "url": "^/mcp/?$",
+      "verb": "POST,GET,DELETE",
+      "access_level": 0,
+      "headers_to_exclude": [],
+      "bruteforce_protection": []
+    },
+    {
+      "url": "^/oauth-protected-resource$",
+      "verb": "GET",
+      "access_level": 0,
+      "headers_to_exclude": [],
+      "bruteforce_protection": []
+    }
+  ]
+}

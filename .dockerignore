@@ -1,0 +1,7 @@
+# Allowlist, so .env, key files and databases never enter the build context.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+!LICENSE

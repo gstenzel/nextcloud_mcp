@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SPDX-FileCopyrightText: 2026 Gerhard Stenzel and contributors
+  SPDX-License-Identifier: MIT
+
+  Development manifest: main tracks checked GitHub Actions builds. Before an
+  App Store release, pin the published release tag and complete docs/release.md.
+-->
+<info>
+  <id>nc_mcp</id>
+  <name>Nextcloud MCP</name>
+  <summary>Connect AI clients to Nextcloud with OAuth and per-tool admin controls</summary>
+  <description><![CDATA[
+Connect MCP clients such as ChatGPT to your Nextcloud files, mail, calendars,
+tasks and Collectives. Nextcloud MCP is a stateless Go External App (ExApp)
+using Streamable HTTP and Nextcloud-managed authentication and settings.
+
+Administrators select the allowed OAuth clients and enable individual tools at
+Settings > Administration > Declarative Settings. All tools start disabled.
+The server enforces these settings when tools are listed and executed.
+
+Available tools include file search, text and Office document extraction,
+bounded binary downloads, mail reads, CalDAV reads and Collectives page reads.
+PDF extraction and write operations are not available in this release candidate.
+Nextcloud Mail and Collectives are required only for their respective tools.
+
+Requires Nextcloud 35, AppAPI and the OpenID Connect Provider app (oidc,
+H2CK/oidc) configured to issue resource-bound JWT access tokens. The built-in
+oauth2 app and the user_oidc login app do not replace this provider.
+No separate database, stored user tokens, Authentik integration or Context
+Agent installation is required.
+
+After changing enabled tools, reload the tool list in the MCP client. For
+setup instructions and current release limitations, see the repository README.
+]]></description>
+  <version>0.2.0</version>
+  <licence>MIT</licence>
+  <author>Gerhard Stenzel</author>
+  <author>Nextcloud MCP contributors</author>
+  <namespace>NcMcp</namespace>
+  <documentation>
+    <user>https://github.com/gstenzel/nextcloud_mcp/blob/main/README.md</user>
+    <admin>https://github.com/gstenzel/nextcloud_mcp/blob/main/exapp/README.md</admin>
+    <developer>https://github.com/gstenzel/nextcloud_mcp/blob/main/docs/adr-002-stateless-exapp.md</developer>
+  </documentation>
+  <category>tools</category>
+  <category>ai</category>
+  <website>https://github.com/gstenzel/nextcloud_mcp</website>
+  <bugs>https://github.com/gstenzel/nextcloud_mcp/issues</bugs>
+  <repository type="git">https://github.com/gstenzel/nextcloud_mcp</repository>
+  <dependencies>
+    <nextcloud min-version="35" max-version="35"/>
+  </dependencies>
+  <external-app>
+    <docker-install>
+      <registry>ghcr.io</registry>
+      <image>gstenzel/nextcloud_mcp</image>
+      <image-tag>main</image-tag>
+    </docker-install>
+    <environment-variables>
+      <variable>
+        <name>NCMCP_RESOURCE_URL</name>
+        <display-name>Public MCP resource URL</display-name>
+        <description>Exact HTTPS URL ending in /mcp, including the Nextcloud proxy prefix.</description>
+        <default/>
+      </variable>
+      <variable>
+        <name>NCMCP_OIDC_ISSUER</name>
+        <display-name>OIDC issuer override</display-name>
+        <description>Exact discovery issuer; defaults to the normalized NEXTCLOUD_URL.</description>
+        <default/>
+      </variable>
+      <variable>
+        <name>NCMCP_OIDC_DISCOVERY_URL</name>
+        <display-name>OIDC discovery URL override</display-name>
+        <description>Defaults to the Nextcloud oidc app's openid-configuration route.</description>
+        <default/>
+      </variable>
+      <variable>
+        <name>NCMCP_REQUIRED_SCOPES</name>
+        <display-name>Required OAuth scopes</display-name>
+        <description>Comma-separated scope names.</description>
+        <default>openid</default>
+      </variable>
+      <variable>
+        <name>NCMCP_LOG_LEVEL</name>
+        <display-name>Log level</display-name>
+        <description>JSON logs on standard output: debug, info, warn or error. Request bodies and credentials are not logged.</description>
+        <default>info</default>
+      </variable>
+    </environment-variables>
+    <routes>
+      <route>
+        <url>^/mcp/?$</url>
+        <verb>POST,GET,DELETE</verb>
+        <access_level>PUBLIC</access_level>
+        <headers_to_exclude>[]</headers_to_exclude>
+      </route>
+      <route>
+        <url>^/oauth-protected-resource$</url>
+        <verb>GET</verb>
+        <access_level>PUBLIC</access_level>
+        <headers_to_exclude>[]</headers_to_exclude>
+      </route>
+    </routes>
+  </external-app>
+</info>
