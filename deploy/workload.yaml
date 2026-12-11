@@ -3,6 +3,9 @@
 # main tracks successful development builds. Pin a published version or digest
 # for production; confirm the GHCR package can be pulled by the cluster.
 # nc-mcp-config follows config.example.env, including NCMCP_LOG_LEVEL (default info).
+# For this manual PHP-proxy example, explicitly set NCMCP_RESOURCE_URL to
+# https://YOUR-NEXTCLOUD/index.php/apps/app_api/proxy/nc_mcp/mcp; the empty
+# managed default instead selects the HaRP /exapps/nc_mcp/mcp route.
 # OAuth client IDs and tool choices belong in Nextcloud admin Declarative Settings,
 # not this ConfigMap. Logs are JSON on stdout and need no persistent volume.
 apiVersion: apps/v1

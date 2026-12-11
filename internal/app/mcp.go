@@ -77,7 +77,7 @@ func (r *mcpRuntime) getServer(_ *http.Request) *mcp.Server {
 		r.policy.gate.Load().enabled && r.policy.now().Before(current.expires) {
 		return r.server
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: "nc-mcp", Version: "0.2.0"}, &mcp.ServerOptions{
+	server := mcp.NewServer(&mcp.Implementation{Name: "nc-mcp", Title: "MCP Server", Version: "0.2.0"}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 	})
 	server.AddReceivingMiddleware(r.logMethods)

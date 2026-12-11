@@ -45,8 +45,8 @@ RUN set -eu; \
     done
 
 FROM gcr.io/distroless/static-debian13:nonroot
-LABEL org.opencontainers.image.title="Nextcloud MCP" \
-      org.opencontainers.image.description="Stateless Nextcloud MCP ExApp with OAuth and administrator tool controls" \
+LABEL org.opencontainers.image.title="MCP Server" \
+      org.opencontainers.image.description="Stateless MCP server for Nextcloud with OAuth and administrator tool controls" \
       org.opencontainers.image.source="https://github.com/gstenzel/nextcloud_mcp" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="0.2.0"

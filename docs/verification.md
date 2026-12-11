@@ -8,9 +8,11 @@ Targeted read-only smoke tests on an existing Nextcloud deployment succeeded on 
 
 ## Automated checks
 
-The [GitHub Actions workflow](../.github/workflows/ci.yml) runs these code gates before its container build and publish jobs:
+The [GitHub Actions workflow](../.github/workflows/ci.yml) runs these code and packaging gates before its container build and publish jobs:
 
 ```sh
+python3 -m unittest discover -s scripts/tests -v
+python3 scripts/release.py package --output /tmp/nc-mcp-package
 gofmt -s -l cmd internal
 go mod tidy -diff
 go vet -tags integration ./...
@@ -21,7 +23,9 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
 The runtime and diagnostic CLI are built with Go 1.27.5. Pull requests build the image without pushing it; main and release-tag runs publish to GHCR only after checks pass. Consult the corresponding [workflow run](https://github.com/gstenzel/nextcloud_mcp/actions) for the actual result and image digest. Image construction does not test anonymous registry access, App Store acceptance or installation.
 
-Local run on 2026-12-11: formatting, `go vet`, staticcheck, the complete race-test suite, binary builds and govulncheck passed. Govulncheck reported **No vulnerabilities found**. XML metadata, registration routes/versions, YAML and documentation links were checked. Official App Store XSD validation still rejects `external-app/routes`, as recorded in the release document; it is not reported as passing.
+Local verification of the release-preparation changes on 2026-12-11 passed: formatting, `go mod tidy -diff`, `go vet`, staticcheck, the complete race-test suite, binary builds, release-tool tests, unsigned package preparation and govulncheck. Govulncheck reported **No vulnerabilities found**. The workflow definitions passed actionlint. XML metadata, registration routes/versions and documentation links were checked. The corresponding GitHub Actions run remains the authoritative evidence for the pushed commit and its container build.
+
+The manifest also passed the actual Store metadata-validation process on 2026-12-11: preprocessing with `pre-info.xslt`, then XSD validation. This is different from applying the XSD to the unprocessed file. AppAPI restores the routes from the original signed archive; the route declarations remain present. See [the verified metadata path and sources](release.md#metadata-validation-and-signatures).
 
 ### Security and integration boundaries covered by fixtures
 
@@ -34,10 +38,18 @@ Local run on 2026-12-11: formatting, `go vet`, staticcheck, the complete race-te
 - Diagnostic CLI: PKCE known vector, callback state/replay, safe read-only probes, bounded outputs and retries for safe HTTP 429 responses. OAuth exchanges are never automatically retried.
 - TCP/FRP supervision and temporary configuration. The real Unix-socket integration test skips when the local executor forbids AF_UNIX creation; Linux CI is expected to run it normally.
 
+### Release preparation checks
+
+The release tooling uses local fixtures for package identity, version/tag matching, the `nc_mcp/` archive root, deterministic staging and preservation of the original routes. It checks release/source/image provenance before submission, refuses to replace differing existing assets, and keeps signing/Store submission behind an explicit command. These tests do not contact the Store or use a real signing credential.
+
+The OIDC onboarding fixtures exercise startup without a provider, default resource derivation from trusted configuration, bounded discovery recovery, diagnostic readiness and authenticated setup checks. An empty allowlist remains a valid configuration that denies access; it produces an administrator warning rather than removing the process from the callback path.
+
+A separate local process test ran the built server against a loopback fixture with no OIDC provider. Startup, heartbeat and protected-resource metadata succeeded without provider I/O; the resource included the configured Nextcloud subdirectory. Diagnostic readiness and MCP access returned retryable HTTP 503 responses, repeated requests respected the retry cooldown, heartbeat continued working and SIGTERM completed a clean shutdown. This tests the real entrypoint and HTTP listener, without production credentials or a container deployment.
+
 The fixtures use synthetic data. They do not prove compatibility with every Nextcloud Mail/Collectives version or validate mutations against a live server. Write adapters remain unavailable until their upstream contracts have been checked separately.
 
 ## Manual acceptance still required
 
 Follow [the setup and test guide](../exapp/README.md) to verify the new client-ID field and its upgrade path, existing tool selections, real OAuth/PKCE, logs, restart and user isolation on the target deployment. After changing tools, reload ChatGPT's tool list.
 
-Fresh-installation acceptance using the published GHCR image and App Store submission remain separate checks. Their concrete steps, GHCR visibility verification and the current App Store schema/routes mismatch are recorded in [release.md](release.md).
+Fresh-installation acceptance using the published GHCR image and a real AppAPI/HaRP deploy daemon remains pending. Follow [managed-installation.md](managed-installation.md) on an isolated instance before migrating an existing Argo deployment. Docker/FRP and Kubernetes/direct paths require their own acceptance results. App Store certificate registration, signed submission and installation through the Apps UI remain separate steps in [release.md](release.md).

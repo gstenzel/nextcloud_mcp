@@ -38,6 +38,18 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Test release tooling
+        run: python3 -m unittest discover -s scripts/tests -v
+
+      - name: Prepare unsigned App Store archive
+        run: python3 scripts/release.py package --output "$RUNNER_TEMP/nc-mcp-package"
+
+      - name: Validate release tag and source metadata
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 scripts/release.py package --tag "$RELEASE_TAG" --output "$RUNNER_TEMP/nc-mcp-tag-package"
+
       - name: Check formatting
         run: |
           unformatted=$(gofmt -s -l cmd internal)
@@ -95,6 +107,8 @@ jobs:
   publish:
     name: Build and publish image
     needs: check
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
     if: >-
       (github.event_name == 'push' &&
         (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
@@ -109,6 +123,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Refuse to overwrite a version image
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 scripts/release.py guard-image --tag "$RELEASE_TAG"
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -133,7 +153,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
           labels: |
-            org.opencontainers.image.title=Nextcloud MCP
+            org.opencontainers.image.title=MCP Server
             org.opencontainers.image.description=OAuth-protected MCP access to Nextcloud with administrator tool controls
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
@@ -160,4 +180,46 @@ jobs:
             printf '### Published image\n\n'
             printf 'Digest: `%s`\n\n' "$IMAGE_DIGEST"
             printf '```text\n%s\n```\n' "$IMAGE_TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Prepare GitHub release
+    needs: [check, publish]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the checked release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Package metadata and record image provenance
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: >-
+          python3 scripts/release.py package
+          --tag "$RELEASE_TAG"
+          --commit "$GITHUB_SHA"
+          --image-digest "$IMAGE_DIGEST"
+          --run-id "$GITHUB_RUN_ID"
+          --output dist
+
+      - name: Attach immutable release assets
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/release.py attach --tag "$RELEASE_TAG" --directory dist
+
+      - name: Record next publication step
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          {
+            printf '### Prepared Nextcloud App Store archive\n\n'
+            printf 'Release: `%s`\n\n' "$RELEASE_TAG"
+            printf 'The versioned image and unsigned metadata archive are published. After app registration, run **Publish to Nextcloud App Store** from main, first with publish=false for verification, then with publish=true.\n'
           } >> "$GITHUB_STEP_SUMMARY"

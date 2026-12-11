@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -33,13 +34,14 @@ type Service struct {
 	runtime   *mcpRuntime
 	log       *slog.Logger
 	origin    string
+	resource  string
 	lifecycle sync.Mutex
 	beforeJWT *rate.Limiter
 	perUser   principalLimits
 	active    chan struct{}
 }
 
-func New(ctx context.Context, config Config, log *slog.Logger) (*Service, error) {
+func New(_ context.Context, config Config, log *slog.Logger) (*Service, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
@@ -59,10 +61,10 @@ func New(ctx context.Context, config Config, log *slog.Logger) (*Service, error)
 	}
 	service := &Service{
 		appapi: next, policy: policy, log: log,
-		origin:    resource.Scheme + "://" + resource.Host,
+		origin: resource.Scheme + "://" + resource.Host, resource: config.ResourceURL,
 		beforeJWT: preAuthenticationLimiter(), active: make(chan struct{}, 24),
 	}
-	service.identity, err = identity.New(ctx, config.Identity, client)
+	service.identity, err = identity.NewDeferred(config.Identity, client)
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +87,7 @@ func (s *Service) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("PUT /enabled", s.enabled)
+	mux.HandleFunc("GET /setup_checks", s.setupChecks)
 	mux.HandleFunc("GET /oauth-protected-resource", s.identity.Metadata)
 	// Also useful with a dedicated ingress. The challenge always advertises the
 	// configured public metadata URL, which works behind the Nextcloud prefix.
@@ -102,6 +105,11 @@ func (s *Service) Handler() http.Handler {
 }
 
 func (s *Service) ready(w http.ResponseWriter, r *http.Request) {
+	if err := s.identity.EnsureReady(r.Context()); err != nil {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "OIDC verification unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if err := s.policy.refresh(r.Context()); err != nil {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
@@ -130,8 +138,12 @@ func (s *Service) enabled(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if values[0] == "0" {
 		err = s.appapi.UnregisterSettings(ctx)
+		err = errors.Join(err, s.registerSetupChecks(ctx, false))
 	} else {
-		err = s.appapi.RegisterSettings(ctx, s.policy.defs)
+		err = s.appapi.RegisterSettings(ctx, s.policy.defs, s.resource)
+		if err == nil {
+			err = s.registerSetupChecks(ctx, true)
+		}
 		if err == nil {
 			err = s.policy.enable(ctx, ticket)
 		}
@@ -144,6 +156,65 @@ func (s *Service) enabled(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.InfoContext(ctx, "ExApp lifecycle applied", "enabled", values[0] == "1", "request_id", observability.RequestID(ctx))
 	writeJSON(w, map[string]string{"error": ""})
+}
+
+func (s *Service) registerSetupChecks(ctx context.Context, enabled bool) error {
+	err := s.appapi.SetSetupChecks(ctx, enabled)
+	if errors.Is(err, appapi.ErrUnsupported) {
+		s.log.WarnContext(ctx, "Nextcloud setup checks unavailable", "code", "unsupported_setup_checks",
+			"request_id", observability.RequestID(ctx))
+		return nil
+	}
+	return err
+}
+
+type setupCheck struct {
+	Status    string `json:"status"`
+	Text      string `json:"text"`
+	LinkURL   string `json:"link_url,omitempty"`
+	LinkLabel string `json:"link_label,omitempty"`
+}
+
+// AppAPI polls this private callback for Administration > Overview. No browser
+// session or OAuth bearer can substitute for the trusted AppAPI envelope.
+func (s *Service) setupChecks(w http.ResponseWriter, r *http.Request) {
+	if s.appapi.Authenticate(r) != nil {
+		s.denied(r, "setup_checks", "invalid_appapi_envelope")
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	// AppAPI's callback budget is five seconds. Read configuration directly so a
+	// policy-refresh mutex cannot delay this diagnostic beyond its own deadline.
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	checks := map[string]setupCheck{}
+	warning := func(text string) setupCheck {
+		return setupCheck{Status: "warning", Text: text,
+			LinkURL: "https://github.com/gstenzel/nextcloud_mcp/blob/main/exapp/README.md", LinkLabel: "Setup instructions"}
+	}
+	policy, err := s.appapi.AccessPolicy(ctx)
+	if err != nil {
+		checks["policy"] = warning("MCP Server cannot read its Nextcloud admin settings. Tool access remains denied when the current policy expires. Check AppAPI connectivity and configuration.")
+	} else {
+		if len(policy.ClientIDs) == 0 {
+			checks["clients"] = warning("MCP Server has no allowed OAuth clients. Register a client in the OpenID Connect Provider and add its exact ID under Administration > Declarative settings > MCP Server.")
+		}
+		enabled := false
+		for name, allowed := range policy.Tools {
+			enabled = enabled || (allowed && s.policy.available[name])
+		}
+		if !enabled {
+			checks["tools"] = warning("MCP Server has no enabled tools. Select tools under Administration > Declarative settings > MCP Server, then reload the tool list in ChatGPT.")
+		}
+	}
+	if s.identity.EnsureReady(ctx) != nil {
+		checks["oidc"] = warning("MCP Server cannot verify access tokens. Enable and configure Nextcloud's OpenID Connect Provider; verify the configured issuer and its discovery and signing-key endpoints. Access stays denied until verification is ready. A later request retries automatically after the cooldown.")
+	}
+	// AppAPI rejects responses without a numeric Content-Length, even if small.
+	body, _ := json.Marshal(checks)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
 }
 
 func writeJSON(w http.ResponseWriter, value any) {
@@ -171,7 +242,7 @@ func (s *Service) authenticate(next http.Handler) http.Handler {
 		}
 		principal, err := s.identity.Authenticate(forwarded)
 		if err != nil {
-			s.denied(r, "mcp", "invalid_access_token")
+			s.denied(r, "mcp", "access_token_verification_failed")
 			s.identity.Challenge(w, err)
 			return
 		}

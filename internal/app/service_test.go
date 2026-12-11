@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -34,6 +35,9 @@ func TestExAppAuthenticatedHTTPFlow(t *testing.T) {
 	}
 	var backend *httptest.Server
 	var calls, registrations atomic.Int32
+	var discoveryCalls atomic.Int32
+	var providerMissing atomic.Bool
+	providerMissing.Store(true)
 	var granted atomic.Bool
 	var clientGranted atomic.Bool
 	granted.Store(true)
@@ -44,6 +48,11 @@ func TestExAppAuthenticatedHTTPFlow(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/nc/index.php/apps/oidc/openid-configuration":
+			discoveryCalls.Add(1)
+			if providerMissing.Load() {
+				http.Error(w, "provider not installed", http.StatusNotFound)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": backend.URL + "/nc", "jwks_uri": backend.URL + "/nc/jwks"})
 			return
 		case "/nc/jwks":
@@ -73,6 +82,8 @@ func TestExAppAuthenticatedHTTPFlow(t *testing.T) {
 			ocs(w, []map[string]string{{"configkey": "tool_status", "configvalue": string(policy)}, {"configkey": "oidc_client_ids", "configvalue": clients}})
 		case "/nc/ocs/v2.php/apps/app_api/api/v1/ui/settings":
 			registrations.Add(1)
+			ocs(w, []any{})
+		case "/nc/ocs/v2.php/apps/app_api/api/v1/setup_check":
 			ocs(w, []any{})
 		case "/nc/ocs/v2.php/cloud/user":
 			calls.Add(1)
@@ -166,6 +177,20 @@ func TestExAppAuthenticatedHTTPFlow(t *testing.T) {
 	if w := lifecycle("1"); w.Code != 200 || !strings.Contains(w.Body.String(), `"error":""`) {
 		t.Fatalf("enable: %d %s", w.Code, w.Body.String())
 	}
+	if discoveryCalls.Load() != 0 {
+		t.Fatal("startup, metadata or lifecycle required an installed OIDC provider")
+	}
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/heartbeat", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"ok"`) {
+		t.Fatal("provider absence prevented heartbeat")
+	}
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/setup_checks", nil))
+	if w.Code != 401 || discoveryCalls.Load() != 0 {
+		t.Fatal("unauthenticated setup callback initiated provider I/O")
+	}
+	providerMissing.Store(false)
 	// An unconfigured installation must still register its admin settings, but
 	// the correctly signed token may not access MCP until an admin allows it.
 	r := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
@@ -245,6 +270,154 @@ func TestExAppAuthenticatedHTTPFlow(t *testing.T) {
 	}
 	if err := s.policy.require(t.Context(), "probe", "test-client"); err == nil {
 		t.Fatal("disabled app accepted tool")
+	}
+}
+
+func TestManagedResourceDefaultAndDeploymentValidation(t *testing.T) {
+	t.Parallel()
+	base := map[string]string{
+		"NEXTCLOUD_URL": "https://cloud.example/nested/nc/index.php/",
+		"APP_ID":        "nc_mcp", "APP_SECRET": strings.Repeat("s", 40),
+	}
+	load := func(values map[string]string) (Config, error) {
+		return LoadConfig(func(key string) string { return values[key] })
+	}
+	cfg, err := load(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resource := "https://cloud.example/nested/nc/exapps/nc_mcp/mcp"
+	if cfg.ResourceURL != resource || cfg.Identity.Audience != resource ||
+		cfg.Identity.MetadataURL != strings.TrimSuffix(resource, "/mcp")+"/oauth-protected-resource" ||
+		cfg.AppAPI.BaseURL != "https://cloud.example/nested/nc" {
+		t.Fatal("default resource did not derive from normalized trusted deployment identity")
+	}
+	for _, override := range []string{
+		"https://cloud.example/nested/nc/index.php/apps/app_api/proxy/nc_mcp/mcp",
+		"https://mcp.example/mcp",
+	} {
+		base["NCMCP_RESOURCE_URL"] = override
+		cfg, err := load(base)
+		if err != nil || cfg.ResourceURL != override || cfg.Identity.Audience != override {
+			t.Fatalf("explicit resource override changed: %v", err)
+		}
+	}
+	delete(base, "NCMCP_RESOURCE_URL")
+	for _, change := range []struct{ key, value string }{
+		{"NEXTCLOUD_URL", "http://remote.example/nc"},
+		{"NEXTCLOUD_URL", "https://user:password@cloud.example/nc"},
+		{"NEXTCLOUD_URL", "https://cloud.example/nc?attacker=1"},
+		{"NEXTCLOUD_URL", "https://cloud.example/nc/../other"},
+		{"APP_ID", "../other"},
+		{"APP_ID", "nc_mcp/other"},
+		{"APP_SECRET", "too short"},
+	} {
+		old := base[change.key]
+		base[change.key] = change.value
+		if _, err := load(base); err == nil {
+			t.Errorf("invalid deployment identity accepted: %s", change.key)
+		}
+		base[change.key] = old
+	}
+}
+
+func TestFirstInstallSetupChecksAndOptionalRegistration(t *testing.T) {
+	t.Parallel()
+	for _, setupStatus := range []int{200, 404, 405, 501, 401, 403, 503} {
+		t.Run(strconv.Itoa(setupStatus), func(t *testing.T) {
+			const secret = "first-install-fixture-secret-at-least-32-characters"
+			var providerCalls, policyCalls atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.Path, "/apps/oidc/") {
+					providerCalls.Add(1)
+					http.Error(w, "private upstream details", http.StatusNotFound)
+					return
+				}
+				if r.Header.Get("Authorization-App-Api") != base64.StdEncoding.EncodeToString([]byte(":"+secret)) {
+					t.Error("setup request lost AppAPI authentication")
+				}
+				var data any = []any{}
+				switch r.URL.Path {
+				case "/ocs/v2.php/apps/app_api/ex-app/state":
+					data = 1
+				case "/ocs/v2.php/apps/app_api/api/v1/ex-app/config/get-values":
+					policyCalls.Add(1)
+				case "/ocs/v2.php/apps/app_api/api/v1/ui/settings":
+				case "/ocs/v2.php/apps/app_api/api/v1/setup_check":
+					if setupStatus != 200 {
+						http.Error(w, "private registration details", setupStatus)
+						return
+					}
+				default:
+					t.Errorf("unexpected setup request: %s", r.URL.Path)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"ocs": map[string]any{
+					"meta": map[string]any{"statuscode": 200, "status": "ok"}, "data": data,
+				}})
+			}))
+			defer backend.Close()
+			values := map[string]string{"NEXTCLOUD_URL": backend.URL, "APP_SECRET": secret}
+			cfg, err := LoadConfig(func(key string) string { return values[key] })
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := New(t.Context(), cfg, nil)
+			if err != nil {
+				t.Fatalf("first install with absent provider: %v", err)
+			}
+			defer s.Close()
+			handler := s.Handler()
+			request := func(method, path, token string, authenticated bool) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(method, path, nil)
+				if authenticated {
+					r.Header.Set("Ex-App-Id", cfg.AppAPI.AppID)
+					r.Header.Set("Ex-App-Version", cfg.AppAPI.AppVersion)
+					r.Header.Set("Authorization-App-Api", base64.StdEncoding.EncodeToString([]byte(":"+secret)))
+				}
+				if token != "" {
+					r.Header.Set("Authorization", "Bearer "+token)
+				}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				return w
+			}
+			if w := request("GET", "/setup_checks", "", false); w.Code != 401 ||
+				policyCalls.Load() != 0 || providerCalls.Load() != 0 {
+				t.Fatal("unsigned setup callback exposed status or performed I/O")
+			}
+			w := request("PUT", "/enabled?enabled=1", "", true)
+			optional := setupStatus == 200 || setupStatus == 404 || setupStatus == 405 || setupStatus == 501
+			if got := strings.Contains(w.Body.String(), `"error":""`); got != optional {
+				t.Fatalf("registration status %d: lifecycle response %s", setupStatus, w.Body.String())
+			}
+			if s.policy.gate.Load().enabled != optional || providerCalls.Load() != 0 {
+				t.Fatal("optional diagnostic changed lifecycle security or required OIDC")
+			}
+			if !optional {
+				return
+			}
+			w = request("GET", "/setup_checks", "", true)
+			var checks map[string]setupCheck
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &checks) != nil || len(checks) != 3 ||
+				checks["oidc"].Status != "warning" || checks["clients"].Status != "warning" || checks["tools"].Status != "warning" ||
+				w.Header().Get("Content-Length") != strconv.Itoa(w.Body.Len()) || strings.Contains(w.Body.String(), "private") {
+				t.Fatalf("incorrect bounded admin setup warnings: %d %s", w.Code, w.Body.String())
+			}
+			if w := request("GET", "/readyz", "", false); w.Code != 503 {
+				t.Fatal("readiness did not report missing verifier")
+			}
+			if w := request("GET", "/heartbeat", "", false); w.Code != 200 {
+				t.Fatal("setup failure affected heartbeat")
+			}
+			if w := request("GET", "/oauth-protected-resource", "", false); w.Code != 200 || !strings.Contains(w.Body.String(), cfg.ResourceURL) {
+				t.Fatal("setup failure affected canonical resource metadata")
+			}
+			header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"at+jwt","alg":"RS256","kid":"missing"}`))
+			w = request("POST", "/mcp", header+".e30.c2ln", true)
+			if w.Code != 503 || w.Header().Get("Retry-After") != "5" || providerCalls.Load() != 1 {
+				t.Fatal("MCP did not fail closed or bypassed provider retry cooldown")
+			}
+		})
 	}
 }
 

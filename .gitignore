@@ -16,6 +16,10 @@
 go.work
 go.work.sum
 
+# Release-tool Python caches
+__pycache__/
+*.py[cod]
+
 # Local editor and agent configuration
 .agents/
 .claude/

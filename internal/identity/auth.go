@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
@@ -57,7 +56,9 @@ type Service struct {
 	jwksURL string
 	now     func() time.Time
 
-	mu          sync.Mutex
+	// The single refresh slot also protects the key cache. Unlike a mutex, a
+	// caller waiting for another refresh can stop when its request is canceled.
+	refreshSlot chan struct{}
 	keys        map[string]*rsa.PublicKey
 	refreshedAt time.Time
 	nextAttempt time.Time
@@ -66,6 +67,20 @@ type Service struct {
 // New fetches bounded, same-origin discovery and public signing keys. No cookie,
 // OAuth client secret, access token or refresh token is sent to these endpoints.
 func New(ctx context.Context, cfg Config, client *http.Client) (*Service, error) {
+	s, err := NewDeferred(cfg, client)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.EnsureReady(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// NewDeferred validates deployment identity without contacting the provider.
+// It lets ExApp lifecycle and settings start before OIDC is installed. MCP
+// authentication remains closed until bounded discovery and key loading succeed.
+func NewDeferred(cfg Config, client *http.Client) (*Service, error) {
 	issuer, err := endpointURL(cfg.Issuer)
 	if err != nil {
 		return nil, errors.New("invalid OIDC issuer URL")
@@ -101,23 +116,25 @@ func New(ctx context.Context, cfg Config, client *http.Client) (*Service, error)
 	if client != nil {
 		safeClient.Transport = client.Transport
 	}
-	s := &Service{cfg: cfg, client: safeClient, now: time.Now}
+	return &Service{cfg: cfg, client: safeClient, now: time.Now, refreshSlot: make(chan struct{}, 1)}, nil
+}
+
+// discoveryKeysURL only uses the configured issuer origin, never an inbound
+// request header. No credentials are sent to discovery or signing-key endpoints.
+func (s *Service) discoveryKeysURL(ctx context.Context) (string, error) {
 	var document struct {
 		Issuer string `json:"issuer"`
 		JWKS   string `json:"jwks_uri"`
 	}
-	if err := s.getJSON(ctx, cfg.DiscoveryURL, &document); err != nil || document.Issuer != cfg.Issuer {
-		return nil, errMetadata
+	if err := s.getJSON(ctx, s.cfg.DiscoveryURL, &document); err != nil || document.Issuer != s.cfg.Issuer {
+		return "", errMetadata
 	}
+	issuer, _ := endpointURL(s.cfg.Issuer) // validated before the service is created
 	jwks, err := endpointURL(document.JWKS)
 	if err != nil || jwks.Path == "" || !sameOrigin(issuer, jwks) {
-		return nil, errMetadata
+		return "", errMetadata
 	}
-	s.jwksURL = document.JWKS
-	if err := s.refreshKeys(ctx, s.now()); err != nil {
-		return nil, errMetadata
-	}
-	return s, nil
+	return document.JWKS, nil
 }
 
 func endpointURL(raw string) (*url.URL, error) {
@@ -170,14 +187,29 @@ func (s *Service) getJSON(ctx context.Context, endpoint string, out any) error {
 	return nil
 }
 
-// refreshKeys runs under mu after construction. A failed refresh never extends
-// the lifetime of cached keys; unknown kid values cannot trigger unbounded I/O.
+// refreshKeys runs while holding refreshSlot. A failed refresh never extends
+// the lifetime of cached keys. There is one bounded attempt at a time, followed
+// by a cooldown even on failure; no retry worker outlives the incoming request.
 func (s *Service) refreshKeys(ctx context.Context, now time.Time) error {
 	s.nextAttempt = now.Add(jwksRetryInterval)
+	defer func() { s.nextAttempt = s.now().Add(jwksRetryInterval) }()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	jwksURL := s.jwksURL
+	if jwksURL == "" {
+		var err error
+		jwksURL, err = s.discoveryKeysURL(ctx)
+		if err != nil {
+			return errMetadata
+		}
+	}
+	// Retry discovery after any failed key load. This also recovers if an
+	// initially incomplete provider configuration later changes its JWKS path.
+	s.jwksURL = ""
 	var document struct {
 		Keys []json.RawMessage `json:"keys"`
 	}
-	if s.getJSON(ctx, s.jwksURL, &document) != nil || len(document.Keys) == 0 || len(document.Keys) > maxSigningKeys {
+	if s.getJSON(ctx, jwksURL, &document) != nil || len(document.Keys) == 0 || len(document.Keys) > maxSigningKeys {
 		return errMetadata
 	}
 	keys := make(map[string]*rsa.PublicKey)
@@ -205,18 +237,54 @@ func (s *Service) refreshKeys(ctx context.Context, now time.Time) error {
 	if len(keys) == 0 {
 		return errMetadata
 	}
-	s.keys, s.refreshedAt = keys, now
+	s.keys, s.refreshedAt, s.jwksURL = keys, now, jwksURL
 	return nil
 }
 
-func (s *Service) signingKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Service) lock(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return errMetadata
+	}
+	select {
+	case s.refreshSlot <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return errMetadata
+	}
+}
+
+// EnsureReady retries initialization or an expired cache on demand. Callers
+// share the same cooldown as token verification; failures contain no upstream
+// response details. Valid cached keys remain usable only for their original TTL.
+func (s *Service) EnsureReady(ctx context.Context) error {
+	if err := s.lock(ctx); err != nil {
+		return err
+	}
+	defer func() { <-s.refreshSlot }()
 	now := s.now()
-	if key := s.keys[kid]; key != nil && now.Before(s.refreshedAt.Add(jwksTTL)) {
+	if len(s.keys) != 0 && now.Before(s.refreshedAt.Add(jwksTTL)) {
+		return nil
+	}
+	if now.Before(s.nextAttempt) {
+		return errMetadata
+	}
+	return s.refreshKeys(ctx, now)
+}
+
+func (s *Service) signingKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	if err := s.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer func() { <-s.refreshSlot }()
+	now := s.now()
+	fresh := len(s.keys) != 0 && now.Before(s.refreshedAt.Add(jwksTTL))
+	if key := s.keys[kid]; key != nil && fresh {
 		return key, nil
 	}
 	if now.Before(s.nextAttempt) || s.refreshKeys(ctx, now) != nil {
+		if !fresh {
+			return nil, errMetadata
+		}
 		return nil, errInvalidToken
 	}
 	if key := s.keys[kid]; key != nil {
@@ -247,7 +315,7 @@ func (s *Service) Authenticate(r *http.Request) (Principal, error) {
 	}
 	key, err := s.signingKey(r.Context(), header["kid"])
 	if err != nil {
-		return Principal{}, errInvalidToken
+		return Principal{}, err
 	}
 	signed, err := jose.ParseSignedCompact(raw, []jose.SignatureAlgorithm{jose.RS256})
 	if err != nil {
@@ -344,7 +412,12 @@ func scopeOK(scope string) bool {
 func (s *Service) Challenge(w http.ResponseWriter, err error) {
 	value := fmt.Sprintf("Bearer resource_metadata=%q", s.cfg.MetadataURL)
 	status := http.StatusUnauthorized
-	if errors.Is(err, errScope) {
+	if errors.Is(err, errMetadata) {
+		// An unavailable verifier is not proof that a credential is invalid.
+		// Keep the canonical challenge, but don't induce unnecessary re-login.
+		status = http.StatusServiceUnavailable
+		w.Header().Set("Retry-After", "5")
+	} else if errors.Is(err, errScope) {
 		value += fmt.Sprintf(", error=\"insufficient_scope\", scope=%q", strings.Join(s.cfg.RequiredScopes, " "))
 		status = http.StatusForbidden
 	} else if !errors.Is(err, errNoToken) {

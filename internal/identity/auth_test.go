@@ -19,14 +19,16 @@ import (
 )
 
 type providerFixture struct {
-	server   *httptest.Server
-	key      *rsa.PrivateKey
-	keySet   atomic.Pointer[jose.JSONWebKeySet]
-	keyCalls atomic.Int64
-	failKeys atomic.Bool
-	leaked   atomic.Bool
-	clock    atomic.Int64
-	config   Config
+	server         *httptest.Server
+	key            *rsa.PrivateKey
+	keySet         atomic.Pointer[jose.JSONWebKeySet]
+	keyCalls       atomic.Int64
+	failKeys       atomic.Bool
+	failDiscovery  atomic.Bool
+	discoveryCalls atomic.Int64
+	leaked         atomic.Bool
+	clock          atomic.Int64
+	config         Config
 }
 
 func newProviderFixture(t *testing.T) (*Service, *providerFixture) {
@@ -42,6 +44,11 @@ func newProviderFixture(t *testing.T) (*Service, *providerFixture) {
 	}}})
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /nc/index.php/apps/oidc/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		f.discoveryCalls.Add(1)
+		if f.failDiscovery.Load() {
+			http.Error(w, "provider not installed; private upstream detail", http.StatusNotFound)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"issuer": f.server.URL + "/nc", "jwks_uri": f.server.URL + "/nc/index.php/apps/oidc/jwks",
 			"authorization_endpoint": f.server.URL + "/nc/index.php/apps/oidc/authorize",
@@ -335,6 +342,9 @@ func TestRejectUntrustedDiscoveryAndKeys(t *testing.T) {
 			if _, err := New(t.Context(), cfg, nil); err == nil {
 				t.Fatal("unsafe configuration accepted")
 			}
+			if _, err := NewDeferred(cfg, nil); err == nil {
+				t.Fatal("deferred startup accepted unsafe deployment identity")
+			}
 		})
 	}
 	f.keySet.Store(&jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
@@ -390,5 +400,136 @@ func TestVerifiedClientIdentityDoesNotRequireStaticAllowlist(t *testing.T) {
 	principal, err := s.Authenticate(bearerRequest(signClaims(t, f.key, "current", "at+jwt", claims)))
 	if err != nil || principal.ClientID != "newly-registered-client" {
 		t.Fatalf("verified client identity not preserved: %v", err)
+	}
+}
+
+func TestDeferredProviderRecoveryAndSharedCooldown(t *testing.T) {
+	t.Parallel()
+	for _, missing := range []string{"discovery", "keys"} {
+		t.Run(missing, func(t *testing.T) {
+			_, f := newProviderFixture(t)
+			f.discoveryCalls.Store(0)
+			f.keyCalls.Store(0)
+			f.failDiscovery.Store(missing == "discovery")
+			f.failKeys.Store(missing == "keys")
+			s, err := NewDeferred(f.config, f.server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.now = func() time.Time { return time.Unix(f.clock.Load(), 0) }
+			if f.discoveryCalls.Load() != 0 || f.keyCalls.Load() != 0 {
+				t.Fatal("deferred startup performed provider I/O")
+			}
+			w := httptest.NewRecorder()
+			s.Metadata(w, httptest.NewRequest(http.MethodGet, "/oauth-protected-resource", nil))
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), f.config.Audience) {
+				t.Fatal("unconfigured provider hid resource metadata")
+			}
+			raw := signClaims(t, f.key, "current", "at+jwt", f.claims())
+			if _, err := s.Authenticate(bearerRequest(raw)); err != errMetadata {
+				t.Fatalf("unavailable provider did not fail closed: %v", err)
+			}
+			w = httptest.NewRecorder()
+			s.Challenge(w, errMetadata)
+			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "5" ||
+				strings.Contains(w.Header().Get("WWW-Authenticate"), "invalid_token") ||
+				strings.Contains(w.Body.String(), "private") {
+				t.Fatal("unavailable verifier is not a sanitized retryable response")
+			}
+			discoveryCalls, keyCalls := f.discoveryCalls.Load(), f.keyCalls.Load()
+			var wg sync.WaitGroup
+			for range 30 {
+				wg.Go(func() {
+					if s.EnsureReady(t.Context()) == nil {
+						t.Error("unconfigured readiness failed open")
+					}
+					if _, err := s.Authenticate(bearerRequest(raw)); err == nil {
+						t.Error("unconfigured token verification failed open")
+					}
+				})
+			}
+			wg.Wait()
+			if f.discoveryCalls.Load() != discoveryCalls || f.keyCalls.Load() != keyCalls {
+				t.Fatal("concurrent requests bypassed shared discovery/JWKS cooldown")
+			}
+			f.failDiscovery.Store(false)
+			f.failKeys.Store(false)
+			f.clock.Add(6)
+			for range 30 {
+				wg.Go(func() {
+					if err := s.EnsureReady(t.Context()); err != nil {
+						t.Error("readiness did not recover")
+					}
+					if _, err := s.Authenticate(bearerRequest(raw)); err != nil {
+						t.Error("token verification did not recover")
+					}
+				})
+			}
+			wg.Wait()
+			if f.discoveryCalls.Load() != discoveryCalls+1 || f.keyCalls.Load() != keyCalls+1 {
+				t.Fatal("recovery was not one shared discovery/JWKS attempt")
+			}
+			if f.leaked.Load() {
+				t.Fatal("credential leaked during deferred recovery")
+			}
+		})
+	}
+}
+
+func TestDeferredRefreshAndWaitersRespectCancellation(t *testing.T) {
+	t.Parallel()
+	entered, upstreamCanceled := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) != 1 {
+			t.Error("cancellation caused another provider request")
+			return
+		}
+		close(entered)
+		<-r.Context().Done()
+		close(upstreamCanceled)
+	}))
+	defer server.Close()
+	s, err := NewDeferred(Config{Issuer: server.URL, Audience: server.URL + "/mcp", MetadataURL: server.URL + "/metadata"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.EnsureReady(ctx) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("refresh did not start")
+	}
+	waitCtx, stopWaiting := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer stopWaiting()
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- s.EnsureReady(waitCtx) }()
+	select {
+	case err := <-waitDone:
+		if err == nil {
+			t.Fatal("canceled waiter reported ready")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiter ignored its context while another refresh was in flight")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("canceled refresh reported ready")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("refresh did not stop with the request")
+	}
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("upstream request survived cancellation")
+	}
+	if s.EnsureReady(t.Context()) == nil || calls.Load() != 1 {
+		t.Fatal("failed cancellation bypassed cooldown")
 	}
 }

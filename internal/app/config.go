@@ -23,7 +23,28 @@ type Config struct {
 
 func LoadConfig(get func(string) string) (Config, error) {
 	base := strings.TrimSuffix(strings.TrimSuffix(get("NEXTCLOUD_URL"), "/"), "/index.php")
+	appID := cmp.Or(get("APP_ID"), "nc_mcp")
+	deployment := appapi.Config{
+		BaseURL: base, AppID: appID,
+		AppVersion: cmp.Or(get("APP_VERSION"), "0.2.0"), AppSecret: get("APP_SECRET"),
+	}
+	if deployment.AppSecret == "" {
+		return Config{}, errors.New("APP_SECRET is required")
+	}
+	// Reuse AppAPI's path and identity validation before deriving public URLs.
+	next, err := appapi.New(deployment, nil)
+	if err != nil {
+		return Config{}, errors.New("invalid Nextcloud ExApp deployment identity")
+	}
+	base = next.BaseURL()
+	deployment.BaseURL = base
 	resource := get("NCMCP_RESOURCE_URL")
+	if resource == "" {
+		// Managed HaRP deployments expose ExApps under this public prefix. Only
+		// trusted deployment configuration determines the OAuth resource; Host
+		// and forwarded request headers must never influence its identity.
+		resource = base + "/exapps/" + appID + "/mcp"
+	}
 	u, err := url.Parse(resource)
 	if err != nil || !validURL(u) || !strings.HasSuffix(u.Path, "/mcp") || u.RawPath != "" {
 		return Config{}, errors.New("NCMCP_RESOURCE_URL must be an absolute HTTPS URL ending in /mcp without a trailing slash")
@@ -49,10 +70,7 @@ func LoadConfig(get func(string) string) (Config, error) {
 			Audience:     resource, MetadataURL: metadata.String(),
 			RequiredScopes: scopes,
 		},
-		AppAPI: appapi.Config{
-			BaseURL: base, AppID: cmp.Or(get("APP_ID"), "nc_mcp"),
-			AppVersion: cmp.Or(get("APP_VERSION"), "0.2.0"), AppSecret: get("APP_SECRET"),
-		},
+		AppAPI:     deployment,
 		ListenAddr: net.JoinHostPort(host, strconv.Itoa(port)), ResourceURL: resource,
 	}
 	for _, v := range []struct{ name, value string }{
@@ -63,9 +81,6 @@ func LoadConfig(get func(string) string) (Config, error) {
 		if e != nil || !validURL(target) {
 			return Config{}, fmt.Errorf("%s must be an HTTPS URL (HTTP allowed only on loopback)", v.name)
 		}
-	}
-	if cfg.AppAPI.AppSecret == "" {
-		return Config{}, errors.New("APP_SECRET is required")
 	}
 	return cfg, nil
 }

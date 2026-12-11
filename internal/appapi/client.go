@@ -36,6 +36,7 @@ var (
 	ErrAuthentication = errors.New("invalid AppAPI authentication")
 	ErrUnavailable    = errors.New("nextcloud AppAPI unavailable")
 	ErrConfiguration  = errors.New("invalid AppAPI configuration")
+	ErrUnsupported    = errors.New("AppAPI setup checks are unsupported")
 )
 
 type Config struct {
@@ -248,7 +249,7 @@ func (c *Client) SetProgress(ctx context.Context, progress int) error {
 	return c.ocs(ctx, http.MethodPut, []string{"ex-app", "status"}, map[string]int{"progress": progress}, &out)
 }
 
-func (c *Client) RegisterSettings(ctx context.Context, definitions []tool.Definition) error {
+func (c *Client) RegisterSettings(ctx context.Context, definitions []tool.Definition, resourceURL string) error {
 	type option struct {
 		Name  string `json:"name"`
 		Value string `json:"value"`
@@ -275,8 +276,8 @@ func (c *Client) RegisterSettings(ctx context.Context, definitions []tool.Defini
 	slices.SortFunc(options, func(a, b option) int { return strings.Compare(a.Value, b.Value) })
 	form := map[string]any{
 		"id": FormID, "section_type": "admin", "section_id": "declarative_settings",
-		"title": "Nextcloud MCP", "priority": 10,
-		"description": "Only explicitly allowed OAuth clients and enabled tools can access Nextcloud. Changes apply within two seconds. Reload the tool list in ChatGPT after changing tools.",
+		"title": "MCP Server", "priority": 10,
+		"description": "Enable Nextcloud's OpenID Connect Provider, register your OAuth client, then allow its exact client ID and select tools below. MCP resource URL: " + resourceURL + ". See Administration > Overview for setup warnings. Only explicitly allowed clients and enabled tools can access Nextcloud. Changes apply within two seconds. Reload the tool list in ChatGPT after changing tools.",
 		"fields": []any{map[string]any{
 			"id": PolicyKey, "title": "Enabled MCP tools", "type": "multi-checkbox",
 			"description": "Disabled tools cannot be listed or executed. Tools awaiting API write verification are omitted.",
@@ -294,6 +295,35 @@ func (c *Client) RegisterSettings(ctx context.Context, definitions []tool.Defini
 func (c *Client) UnregisterSettings(ctx context.Context) error {
 	var out json.RawMessage
 	return c.ocs(ctx, http.MethodDelete, []string{"api", "v1", "ui", "settings"}, map[string]string{"formId": FormID}, &out)
+}
+
+// SetSetupChecks opts into Nextcloud 35's authenticated /setup_checks callback.
+// It needs no public ExApp route. Only an unsupported HTTP endpoint is optional;
+// authentication failures, malformed OCS responses and outages remain errors.
+func (c *Client) SetSetupChecks(ctx context.Context, enabled bool) error {
+	method := http.MethodDelete
+	if enabled {
+		method = http.MethodPost
+	}
+	response, err := c.session("").Request(ctx, nextcloud.Request{
+		Method:   method,
+		Segments: []string{"ocs", "v2.php", "apps", "app_api", "api", "v1", "setup_check"},
+		Query:    url.Values{"format": {"json"}},
+		Header:   http.Header{"Accept": {"application/json"}, "Content-Type": {"application/json"}},
+		Body:     []byte("{}"), MaxBytes: 512 << 10,
+		Expected: []int{http.StatusOK, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented},
+	})
+	if err != nil {
+		return ErrUnavailable
+	}
+	if response.Status != http.StatusOK {
+		return ErrUnsupported
+	}
+	var out json.RawMessage
+	if nextcloud.DecodeOCS(response.Body, &out) != nil {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 // AccessPolicy loads tool and client authorization together. A failed or

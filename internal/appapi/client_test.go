@@ -210,12 +210,16 @@ func TestAppAPIStateSettingsAndPolicyProtocol(t *testing.T) {
 		{Name: "files_list", App: "files", ReadOnly: true},
 		{Name: "files_unverified", App: "files", NeedsWriteVerification: true},
 	}
-	if err := c.RegisterSettings(t.Context(), defs); err != nil {
+	resource := "https://cloud.example/installation/exapps/nc_mcp/mcp"
+	if err := c.RegisterSettings(t.Context(), defs, resource); err != nil {
 		t.Fatal(err)
 	}
 	form := registered["formScheme"].(map[string]any)
 	if form["section_type"] != "admin" || form["section_id"] != "declarative_settings" {
 		t.Fatal("settings form not admin-only")
+	}
+	if form["title"] != "MCP Server" || !strings.Contains(form["description"].(string), resource) {
+		t.Fatal("settings form is missing setup guidance or canonical resource")
 	}
 	field := form["fields"].([]any)[0].(map[string]any)
 	defaults := field["default"].(map[string]any)
@@ -250,6 +254,50 @@ func TestAppAPIRejectsOCSFailureAndMalformedState(t *testing.T) {
 			t.Errorf("malformed or failed state accepted: %s", body)
 		}
 		server.Close()
+	}
+}
+
+func TestSetupCheckRegistrationContract(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"supported", 200, `{"ocs":{"meta":{"status":"ok","statuscode":200},"data":[]}}`, nil},
+		{"missing route", 404, "not found", ErrUnsupported},
+		{"missing method", 405, "method not allowed", ErrUnsupported},
+		{"not implemented", 501, "not implemented", ErrUnsupported},
+		{"unauthenticated", 401, "unauthorized", ErrUnavailable},
+		{"forbidden", 403, "forbidden", ErrUnavailable},
+		{"outage", 503, "private upstream details", ErrUnavailable},
+		{"OCS auth error", 200, `{"ocs":{"meta":{"status":"failure","statuscode":401},"data":[]}}`, ErrUnavailable},
+		{"malformed OCS", 200, `{}`, ErrUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var methods []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/ocs/v2.php/apps/app_api/api/v1/setup_check" ||
+					r.Header.Get("Authorization-App-Api") == "" || r.Header.Get("Ex-App-Id") != "nc_mcp" ||
+					r.Header.Get("Authorization") != "" {
+					t.Error("setup-check registration did not use authenticated AppAPI contract")
+				}
+				methods = append(methods, r.Method)
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.body)
+			}))
+			defer server.Close()
+			c := testClient(t, server.URL, server.Client())
+			for _, enabled := range []bool{true, false} {
+				if err := c.SetSetupChecks(t.Context(), enabled); err != test.want {
+					t.Fatalf("enabled=%v: got %v, want %v", enabled, err, test.want)
+				}
+			}
+			if !slices.Equal(methods, []string{http.MethodPost, http.MethodDelete}) {
+				t.Fatalf("incorrect registration methods: %v", methods)
+			}
+		})
 	}
 }
 

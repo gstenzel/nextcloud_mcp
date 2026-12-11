@@ -1,4 +1,4 @@
-// Command nc-mcp runs the stateless Nextcloud MCP ExApp.
+// Command nc-mcp runs the stateless MCP Server ExApp.
 package main
 
 import (

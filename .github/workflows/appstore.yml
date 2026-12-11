@@ -1,0 +1,69 @@
+name: Publish to Nextcloud App Store
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag whose successful CI created the release assets (e.g. v0.2.0)
+        required: true
+        type: string
+      publish:
+        description: Sign and submit after verification (requires completed App Store registration)
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+# Publication never cancels another in-flight submission.
+concurrency:
+  group: nextcloud-app-store
+  cancel-in-progress: false
+
+jobs:
+  appstore:
+    name: Verify and optionally publish
+    # Always execute the reviewed main-branch script, never code from user input
+    # or from a selected release archive. The selected tag is validated data.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out reviewed publication tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify source, successful CI, archive and public image
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/release.py verify --tag "$RELEASE_TAG" --output dist
+
+      - name: Sign and publish to Nextcloud App Store
+        if: inputs.publish
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          APPSTORE_TOKEN: ${{ secrets.APPSTORE_TOKEN }}
+        # publish repeats the verification immediately before signing/submission.
+        run: python3 scripts/release.py publish --tag "$RELEASE_TAG"
+
+      - name: Record result
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          DID_PUBLISH: ${{ inputs.publish }}
+        run: |
+          {
+            printf '### Nextcloud App Store release\n\n'
+            printf 'Verified release: `%s`\n\n' "$RELEASE_TAG"
+            if [ "$DID_PUBLISH" = "true" ]; then
+              printf 'Signed archive submitted successfully to the Nextcloud App Store.\n'
+            else
+              printf 'Verification completed. No signing key or App Store token was used; nothing was submitted.\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

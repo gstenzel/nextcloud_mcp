@@ -223,7 +223,7 @@ func (c *component) text(name string) string {
 func newObject(kind, uid string) calendarObject {
 	c := &component{kind: "VCALENDAR"}
 	c.setValue("VERSION", "2.0")
-	c.setValue("PRODID", "-//nc-mcp//Nextcloud MCP//EN")
+	c.setValue("PRODID", "-//nc-mcp//MCP Server//EN")
 	main := &component{kind: kind}
 	main.setValue("UID", uid)
 	main.setValue("DTSTAMP", time.Now().UTC().Format(utcLayout))

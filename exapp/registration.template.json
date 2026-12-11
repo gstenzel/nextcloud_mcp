@@ -1,6 +1,6 @@
 {
   "id": "nc_mcp",
-  "name": "Nextcloud MCP",
+  "name": "MCP Server",
   "version": "0.2.0",
   "secret": "REPLACE_WITH_THE_SAME_RANDOM_APP_SECRET_AS_THE_PROCESS",
   "port": 8080,

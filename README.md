@@ -1,28 +1,28 @@
-# Nextcloud MCP
+# MCP Server
 
 Connect MCP clients such as ChatGPT to your Nextcloud files, mail, calendars, tasks and Collectives. This Go External App (ExApp) uses Nextcloud for authentication, user access and administrator settings. Administrators decide which OAuth clients may connect and which individual tools are available.
 
 The server runs as one stateless process or container. It uses AppAPI and the Nextcloud **OpenID Connect Provider** app, serves Streamable HTTP at `/mcp`, and has no separate database, user-token store, account-linking page or administrator account. It is independent of Context Agent and does not contact Authentik. Your Nextcloud instance can continue to use its existing login or SSO configuration.
 
-**Release status:** `0.2.0` is unreleased. GitHub Actions checks the code and builds container images at `ghcr.io/gstenzel/nextcloud_mcp`. The `main` tag tracks successful development builds; `latest` is published with stable version tags. Use a version tag or digest for reproducible deployments. Fresh-installation acceptance and App Store publication remain open. See the [release checklist](docs/release.md).
+**Release status:** `0.2.0` is unreleased. GitHub Actions checks the code and builds container images at `ghcr.io/gstenzel/nextcloud_mcp`. The `main` tag tracks successful development builds; `latest` is published with stable version tags. Use a version tag or digest for reproducible deployments. App Store packaging and a manually triggered publication workflow are provided; publisher registration and managed fresh-installation acceptance remain open. See the [release guide](docs/release.md).
 
 ## Getting started
 
-1. Prepare Nextcloud 35 with AppAPI and [OpenID Connect Provider (`oidc`, H2CK/oidc)](https://github.com/H2CK/oidc). The implementation's provider reference is [version 2.6.5](https://github.com/H2CK/oidc/tree/2.6.5).
-2. Register an OAuth client in the provider and configure JWT access tokens, PKCE, the client's exact redirect URIs and the public MCP resource URL.
-3. Build and run the ExApp, then register it with AppAPI. The [setup and test guide](exapp/README.md) provides the commands for a local process or a manually managed container.
-4. Open **`/settings/admin/declarative_settings`** in Nextcloud as an administrator. Under **Nextcloud MCP**, enter the allowed OAuth client IDs and enable the tools you want to expose.
+1. Prepare Nextcloud 35 with AppAPI and a working HaRP deploy daemon. Follow the [managed installation guide](docs/managed-installation.md) for Docker or Kubernetes.
+2. Install **MCP Server** through Nextcloud's Apps page once the first App Store release is available. Before publication, use the same managed deployment path with the release manifest as described in that guide. A [manual process/container guide](exapp/README.md) is available for development and Argo-managed installations.
+3. Install and configure [OpenID Connect Provider (`oidc`, H2CK/oidc)](https://github.com/H2CK/oidc). The implementation's provider reference is [version 2.6.5](https://github.com/H2CK/oidc/tree/2.6.5). Register an OAuth client with JWT access tokens, PKCE, the client's exact redirect URIs and the public MCP resource URL.
+4. Open **`/settings/admin/declarative_settings`** in Nextcloud as an administrator. Under **MCP Server**, enter the allowed OAuth client IDs and enable the tools you want to expose.
 5. Connect your MCP client to the public MCP URL, sign in through Nextcloud, and reload the client's tool list whenever the enabled tools change.
 
-The built-in Nextcloud `oauth2` app and the `user_oidc` login app do not provide the token contract required here. The `oidc` **provider** issues the JWT access tokens; the MCP client handles OAuth authorization and refresh. The Go server does not need that client's secret.
+The process can register its settings and answer heartbeat before the OIDC provider is ready. MCP authorization remains unavailable until discovery and usable signing keys have been obtained; later requests retry within bounded limits without restarting the process. The built-in Nextcloud `oauth2` app and the `user_oidc` login app do not provide the required token contract. The `oidc` **provider** issues the JWT access tokens; the MCP client handles OAuth authorization and refresh. The Go server does not need that client's secret.
 
 ## Deployment
 
-The minimal deployment is Nextcloud with the two required apps and one Go process. AppAPI's `manual-install` deploy-daemon entry is a configuration record pointing at that process; it does not require another daemon container. Nextcloud must be able to reach the ExApp for lifecycle callbacks and proxy requests, and the ExApp must be able to reach Nextcloud.
+For installation from Nextcloud's Apps page, **AppAPI and HaRP manage the container**. Docker deployments use HaRP's FRP transport; Kubernetes deployments use HaRP's Kubernetes backend and a directly reachable Service. The app itself remains one stateless process. The [managed installation guide](docs/managed-installation.md) covers the platform prerequisites, initial setup and acceptance checks.
 
-The [Kubernetes examples](deploy/) use one stateless replica, a Service, a ConfigMap and an AppAPI Secret. They require no database or persistent volume. Use them for a deployment managed by Argo or another Kubernetes deployment tool, registered with AppAPI as `manual-install`. The example uses `ghcr.io/gstenzel/nextcloud_mcp:main`; pin a published version or digest for production and configure network access for your installation.
+The [Kubernetes examples](deploy/) instead describe a workload managed by Argo or equivalent deployment tooling and registered with AppAPI as `manual-install`. This path needs no additional deployment daemon container: the manual daemon entry is a Nextcloud configuration record pointing at the process. The supplied workload uses one replica, a Service, a ConfigMap and an AppAPI Secret, with no database or persistent volume. It selects `ghcr.io/gstenzel/nextcloud_mcp:main`; pin a published version or digest for production.
 
-The image also contains the optional FRP client for a managed HaRP deployment. HaRP supplies its transport configuration, and the application uses an ephemeral Unix socket under `/tmp`. That path needs a writable temporary filesystem when the container root filesystem is read-only. Choose one owner for deployment lifecycle: either your deployment tooling with manual AppAPI registration, or an AppAPI-managed deployment. The public image installation path will be verified separately before release.
+Choose one deployment owner. Argo can manage Nextcloud, HaRP and its RBAC while AppAPI manages ExApps, but both must not reconcile the same MCP workload. Nextcloud must be able to reach the ExApp for lifecycle callbacks and the selected proxy path; the ExApp must be able to reach Nextcloud over HTTPS. Managed Docker/FRP uses an ephemeral Unix socket under `/tmp`, which must be writable when the container root filesystem is read-only. HaRP's Kubernetes backend may provision its standard PVC even though this app does not persist data.
 
 ### Deployment configuration
 
@@ -35,23 +35,25 @@ Start from [config.example.env](config.example.env). The server reads exported e
 | `APP_ID` | `nc_mcp`; must match the registered ExApp. |
 | `APP_VERSION` | `0.2.0`; keep it aligned with the manifest and registration. |
 | `APP_HOST`, `APP_PORT` | Bind address and port for manual TCP operation; defaults `0.0.0.0` and `8080`. |
-| `NCMCP_RESOURCE_URL` | Exact public HTTPS MCP URL, ending in `/mcp` without a trailing slash. It is also the required token audience. |
+| `NCMCP_RESOURCE_URL` | Optional exact public HTTPS MCP URL and token audience, ending in `/mcp` without a trailing slash. Empty defaults to normalized `NEXTCLOUD_URL` + `/exapps/<APP_ID>/mcp` for standard HaRP. Set an override for the PHP proxy or a dedicated endpoint. |
 | `NCMCP_OIDC_ISSUER` | Exact discovery `issuer`; defaults to the normalized Nextcloud base URL. |
 | `NCMCP_OIDC_DISCOVERY_URL` | Defaults to the Nextcloud base plus `/index.php/apps/oidc/openid-configuration`. |
 | `NCMCP_REQUIRED_SCOPES` | Comma-separated required scopes; defaults to `openid`. |
 | `NCMCP_LOG_LEVEL` | `debug`, `info`, `warn` or `error`; defaults to `info`. Logs are JSON on stdout. |
 
-For example, the canonical resource for a standard AppAPI proxy deployment is:
+For a standard HaRP deployment, the default canonical resource is:
 
 ```text
-https://cloud.example.org/index.php/apps/app_api/proxy/nc_mcp/mcp
+https://cloud.example.org/exapps/nc_mcp/mcp
 ```
+
+A manually registered deployment using Nextcloud's PHP proxy instead sets `NCMCP_RESOURCE_URL=https://cloud.example.org/index.php/apps/app_api/proxy/nc_mcp/mcp` explicitly. The default comes only from the trusted deployment configuration, never an incoming Host or forwarded header.
 
 Preserve the installation's URL prefix throughout OAuth configuration. Issuer, discovery endpoint and MCP resource URL serve different purposes and must not be interchanged. The server advertises its protected-resource metadata URL in the HTTP 401 challenge. Clients that also require an origin-root `/.well-known/...` URL may need a reverse-proxy rewrite; the app does not change ingress rules automatically.
 
 ## Administration in Nextcloud
 
-Open **Settings → Administration → Declarative Settings → Nextcloud MCP**, at **`/settings/admin/declarative_settings`**. For an installation under a subdirectory, include that prefix. Installations without rewritten URLs may use `/index.php/settings/admin/declarative_settings`. The form appears when the ExApp is registered and enabled.
+Open **Settings → Administration → Declarative Settings → MCP Server**, at **`/settings/admin/declarative_settings`**. For an installation under a subdirectory, include that prefix. Installations without rewritten URLs may use `/index.php/settings/admin/declarative_settings`. The form appears when the ExApp is registered and enabled, even if OIDC setup is incomplete. Its description shows the canonical MCP URL and setup guidance. On supported AppAPI versions, the Nextcloud administration Overview also reports the app's setup checks; those callbacks are authenticated and do not expose a new public endpoint.
 
 | Setting | Meaning |
 |---|---|
@@ -85,7 +87,7 @@ This update moves OAuth client IDs from the deployment environment into Nextclou
 
 1. Update the process/container while retaining the same ExApp ID and AppAPI shared secret.
 2. Open `/settings/admin/declarative_settings`. If the client-ID field is missing, disable and re-enable the ExApp once through Nextcloud, or run the commands below. The enable callback registers the current form schema. Disabling and re-enabling preserves the existing `tool_status` values; do not unregister the app as an upgrade step.
-3. Enter the allowed IDs in **Nextcloud MCP**. Use the same exact IDs as the OIDC clients. Verify the previously enabled tools remain selected.
+3. Enter the allowed IDs in **MCP Server**. Use the same exact IDs as the OIDC clients. Verify the previously enabled tools remain selected.
 4. Remove the obsolete `NCMCP_OIDC_CLIENT_IDS` variable from the deployment. It no longer authorizes any client.
 5. Wait at least two seconds, reconnect the MCP client if needed and reload its tool list. Confirm a permitted read tool succeeds and a disabled tool is rejected.
 
@@ -111,7 +113,7 @@ docker logs nc-mcp-local
 
 Use the namespace or container name appropriate to your deployment. Collect and rotate these logs through your normal container logging system; the app does not create log files or require a volume. Optional FRP subprocess output is not forwarded because its errors can contain private transport configuration; the Go supervisor reports its lifecycle status.
 
-`GET /heartbeat` reports transport health. Liveness **and Service readiness** use this endpoint so Nextcloud can reach the process before registration and while the ExApp is disabled. `/readyz` is an enabled-state/configuration diagnostic and must not be used to exclude an unregistered or disabled process from the callback path.
+`GET /heartbeat` reports transport health independently of OIDC readiness. Liveness **and Service readiness** use this endpoint so Nextcloud can reach the process before registration, during provider setup and while the ExApp is disabled. `/readyz` diagnoses enabled state, settings and OIDC readiness; it must not be used to exclude an unregistered, disabled or incompletely configured process from the callback path. Discovery/JWKS initialization is on demand and retried with a cooldown, without a permanent background worker. Existing JWT validation and key-cache expiry checks still apply after initialization.
 
 ## Compatibility and limitations
 
@@ -152,7 +154,7 @@ go build ./cmd/nc-mcp ./cmd/exapp-check
 docker build -t nc-mcp:local .
 ```
 
-The [setup and test guide](exapp/README.md) covers real OAuth/PKCE, read-only MCP probes, changing policy and testing restart behavior. [Verification notes](docs/verification.md) separate local fixtures from live observations. [ADR 002](docs/adr-002-stateless-exapp.md) explains the authentication and state model. The [changelog](CHANGELOG.md) and [release checklist](docs/release.md) describe this release candidate and the remaining publication steps.
+The [managed installation guide](docs/managed-installation.md) covers the Apps UI, HaRP and first-install acceptance. The [manual setup and test guide](exapp/README.md) covers real OAuth/PKCE, read-only MCP probes, changing policy and testing restart behavior. [Verification notes](docs/verification.md) separate local fixtures from live observations. [ADR 002](docs/adr-002-stateless-exapp.md) explains the authentication and state model. The [changelog](CHANGELOG.md) and [release checklist](docs/release.md) describe this release candidate and the remaining publication steps.
 
 ## License and project links
 

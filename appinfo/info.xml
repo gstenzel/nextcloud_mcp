@@ -3,16 +3,16 @@
   SPDX-FileCopyrightText: 2026 Gerhard Stenzel and contributors
   SPDX-License-Identifier: MIT
 
-  Development manifest: main tracks checked GitHub Actions builds. Before an
-  App Store release, pin the published release tag and complete docs/release.md.
+  Development manifest: main tracks checked GitHub Actions builds. Release
+  packaging pins a staged copy to the matching version; see docs/release.md.
 -->
 <info>
   <id>nc_mcp</id>
-  <name>Nextcloud MCP</name>
+  <name>MCP Server</name>
   <summary>Connect AI clients to Nextcloud with OAuth and per-tool admin controls</summary>
   <description><![CDATA[
 Connect MCP clients such as ChatGPT to your Nextcloud files, mail, calendars,
-tasks and Collectives. Nextcloud MCP is a stateless Go External App (ExApp)
+tasks and Collectives. MCP Server is a stateless Go External App (ExApp)
 using Streamable HTTP and Nextcloud-managed authentication and settings.
 
 Administrators select the allowed OAuth clients and enable individual tools at
@@ -30,17 +30,22 @@ oauth2 app and the user_oidc login app do not replace this provider.
 No separate database, stored user tokens, Authentik integration or Context
 Agent installation is required.
 
+The standard managed HaRP endpoint is NEXTCLOUD_URL/exapps/nc_mcp/mcp.
+Deployment options support an explicit resource URL for other proxy paths.
+The app can be enabled before OIDC setup is complete. MCP requests require a
+usable provider and an allowed client; tools remain unavailable until enabled.
+
 After changing enabled tools, reload the tool list in the MCP client. For
 setup instructions and current release limitations, see the repository README.
 ]]></description>
   <version>0.2.0</version>
   <licence>MIT</licence>
   <author>Gerhard Stenzel</author>
-  <author>Nextcloud MCP contributors</author>
+  <author>MCP Server contributors</author>
   <namespace>NcMcp</namespace>
   <documentation>
     <user>https://github.com/gstenzel/nextcloud_mcp/blob/main/README.md</user>
-    <admin>https://github.com/gstenzel/nextcloud_mcp/blob/main/exapp/README.md</admin>
+    <admin>https://github.com/gstenzel/nextcloud_mcp/blob/main/docs/managed-installation.md</admin>
     <developer>https://github.com/gstenzel/nextcloud_mcp/blob/main/docs/adr-002-stateless-exapp.md</developer>
   </documentation>
   <category>tools</category>
@@ -61,7 +66,7 @@ setup instructions and current release limitations, see the repository README.
       <variable>
         <name>NCMCP_RESOURCE_URL</name>
         <display-name>Public MCP resource URL</display-name>
-        <description>Exact HTTPS URL ending in /mcp, including the Nextcloud proxy prefix.</description>
+        <description>Optional exact HTTPS MCP URL ending in /mcp without a trailing slash. Empty uses NEXTCLOUD_URL/exapps/APP_ID/mcp for managed HaRP. Set an override for the PHP proxy or a dedicated endpoint.</description>
         <default/>
       </variable>
       <variable>
