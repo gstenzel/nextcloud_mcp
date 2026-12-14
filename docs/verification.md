@@ -46,7 +46,47 @@ The OIDC onboarding fixtures exercise startup without a provider, default resour
 
 A separate local process test ran the built server against a loopback fixture with no OIDC provider. Startup, heartbeat and protected-resource metadata succeeded without provider I/O; the resource included the configured Nextcloud subdirectory. Diagnostic readiness and MCP access returned retryable HTTP 503 responses, repeated requests respected the retry cooldown, heartbeat continued working and SIGTERM completed a clean shutdown. This tests the real entrypoint and HTTP listener, without production credentials or a container deployment.
 
-The fixtures use synthetic data. They do not prove compatibility with every Nextcloud Mail/Collectives version or validate mutations against a live server. Write adapters remain unavailable until their upstream contracts have been checked separately.
+The fixtures use synthetic data. They do not prove compatibility with every Nextcloud Mail/Collectives version or validate mutations against a live server. The tool expansion checks write contracts against official documentation and versioned upstream source, with per-route request/response fixtures. Those adapters become individually selectable and remain default-off. [API coverage](api-coverage.md) maps each module's evidence and limitations; [tool design](tool-design.md) records the operation and optional-prompt boundaries. No new live write or email-delivery evidence is claimed.
+
+The additional fixtures cover conditional file edits, share type/recipient boundaries and OCS failures, Collectives metadata/content/trash routes, broader provider discovery and opaque cursors, capability groups, Mail state/draft/send outcomes, CalDAV hierarchy/collection/occurrence contracts, and passive prompt discovery with prerequisite revocation. Final local and CI results must be recorded for the actual reviewed commit; earlier release-preparation results above do not establish that commit's status.
+
+### Tool expansion verification — 2026-12-14
+
+The compiled registry contains **88 tools: 38 read-only and 50 write operations**,
+plus **3 passive prompts**. Every tool name matches the README inventory, every
+write appears in the combined [central](api-coverage.md), [Mail](mail-api.md) and
+[CalDAV](caldav-api.md) source matrices, and local documentation links resolve.
+New tool settings remain opt-in; existing settings and Files-only Search grants
+retain their meanings.
+
+Independent source/contract reviews for the core, CalDAV and Mail adapters were
+completed, with the following corrections covered by regression fixtures:
+
+- Native capability objects pass actual MCP output-schema validation; empty PHP
+  search attributes are accepted; overlapping text matches cannot write; recipient
+  pagination honors the server's next-page signal; Collectives deletion reports
+  native trash evidence without promising recovery from permanent deletion.
+- Task-list deletion and task moves require source ownership where shared/private
+  resources would invalidate the operation. Parent-side child relations cannot
+  silently break hierarchy. Free/busy reports retain explicit unverified completeness.
+- IMAP rewrites reject unrepresentable Reply-To and flowed-text semantics. Draft
+  replacement creates and verifies a new object before moving only the original,
+  avoiding the upstream folder-wide expunge path. Public-send attachments require
+  verified account ownership, and nonconfirmed draft attachment linkage retains a
+  separate uploaded-attachment recovery reference. Delegated-outbox scope and local
+  draft migration losses are explicit in the Mail contract.
+
+On the corrected snapshot, local checks passed with Go 1.27.5: `go test -race
+-count=1 ./...`, `go vet -tags integration ./...`, staticcheck v0.8.2, `go mod tidy
+-diff`, both executable builds, all 21 release-tool tests, unsigned metadata archive
+preparation, formatting and `git diff --check`. Govulncheck v1.10.0 reported
+**No vulnerabilities found**. The final GitHub Actions run on the pull request is
+the evidence for its pushed commit and both container architectures; local binary
+and package checks alone do not establish that container result.
+
+No live domain writes or real emails were used in this verification. AppAPI and
+optional-app compatibility, SMTP delivery, server background-job behavior and
+managed installation acceptance remain deployment-specific checks.
 
 ## Manual acceptance still required
 

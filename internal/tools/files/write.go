@@ -31,20 +31,17 @@ type updateInput struct {
 	Content      string    `json:"content" jsonschema:"Replacement content, up to 1 MiB decoded."`
 	Encoding     string    `json:"encoding" jsonschema:"Use utf8 for text or base64 for RFC 4648 encoded bytes."`
 	ExpectedETag string    `json:"expected_etag" jsonschema:"Strong ETag from files_stat or a previous write."`
-	Approval     bool      `json:"human_has_given_approval"`
 }
 
 type transferInput struct {
 	Source       reference `json:"source" jsonschema:"Identify an existing source file by path or file_id."`
 	Destination  string    `json:"destination_path" jsonschema:"Destination path. Must not already exist."`
 	ExpectedETag string    `json:"expected_source_etag" jsonschema:"Strong ETag of the source file."`
-	Approval     bool      `json:"human_has_given_approval"`
 }
 
 type deleteInput struct {
 	Ref          reference `json:"ref" jsonschema:"Identify a single file by path or file_id."`
 	ExpectedETag string    `json:"expected_etag" jsonschema:"Strong ETag of the file."`
-	Approval     bool      `json:"human_has_given_approval"`
 }
 
 type deleteResult struct {
@@ -54,42 +51,41 @@ type deleteResult struct {
 
 func writeDefinitions() []tool.Definition {
 	return []tool.Definition{
+		tool.New(writeDefinition("files_edit_text", "Apply exact, unique text replacements to a UTF-8 file using its strong ETag. All edits are validated before one write.", true), editText),
 		tool.New(
-			writeDefinition("files_create_folder", "Create one folder in an existing parent folder.", false, false),
+			writeDefinition("files_create_folder", "Create one folder in an existing parent folder.", false),
 			createFolder,
 		),
 		tool.New(
-			writeDefinition("files_create", "Create a file without overwriting existing resources.", false, false),
+			writeDefinition("files_create", "Create a file without overwriting existing resources.", false),
 			createFile,
 		),
 		tool.New(
-			writeDefinition("files_update", "Replace a file only when its strong ETag matches.", true, true),
+			writeDefinition("files_update", "Replace a file only when its strong ETag matches.", true),
 			updateFile,
 		),
 		tool.New(
-			writeDefinition("files_copy", "Copy one file to an unused path. Requires the source file's strong ETag.", false, true),
+			writeDefinition("files_copy", "Copy one file to an unused path. Requires the source file's strong ETag.", false),
 			transfer("COPY"),
 		),
 		tool.New(
-			writeDefinition("files_move", "Move one file to an unused path. Requires the source file's strong ETag.", true, true),
+			writeDefinition("files_move", "Move one file to an unused path. Requires the source file's strong ETag.", true),
 			transfer("MOVE"),
 		),
 		tool.New(
-			writeDefinition("files_delete", "Delete one file if its strong ETag matches. Folder deletion is unsupported.", true, true),
+			writeDefinition("files_delete", "Delete one file if its strong ETag matches. Folder deletion is unsupported.", true),
 			deleteFile,
 		),
 	}
 }
 
-func writeDefinition(name, description string, destructive, approval bool) tool.Definition {
+func writeDefinition(name, description string, destructive bool) tool.Definition {
 	return tool.Definition{
-		Name:                   name,
-		App:                    "files",
-		Description:            description,
-		Destructive:            destructive,
-		Idempotent:             true,
-		Approval:               approval,
-		NeedsWriteVerification: true,
+		Name:        name,
+		App:         "files",
+		Description: description,
+		Destructive: destructive,
+		Idempotent:  true,
 	}
 }
 
@@ -134,7 +130,7 @@ func createFile(ctx context.Context, session *nextcloud.Session, in createInput)
 }
 
 func updateFile(ctx context.Context, session *nextcloud.Session, in updateInput) (node, error) {
-	if !in.Approval || !strongETag(in.ExpectedETag) {
+	if !strongETag(in.ExpectedETag) {
 		return node{}, nextcloud.InvalidArgument
 	}
 	body, contentType, err := fileBody(in.Content, in.Encoding, "")
@@ -237,7 +233,7 @@ func matchedFile(
 
 func transfer(method string) func(context.Context, *nextcloud.Session, transferInput) (node, error) {
 	return func(ctx context.Context, session *nextcloud.Session, in transferInput) (node, error) {
-		if !in.Approval || !strongETag(in.ExpectedETag) {
+		if !strongETag(in.ExpectedETag) {
 			return node{}, nextcloud.InvalidArgument
 		}
 		dest, err := nonRootPath(in.Destination)
@@ -271,7 +267,7 @@ func transfer(method string) func(context.Context, *nextcloud.Session, transferI
 }
 
 func deleteFile(ctx context.Context, session *nextcloud.Session, in deleteInput) (deleteResult, error) {
-	if !in.Approval || !strongETag(in.ExpectedETag) {
+	if !strongETag(in.ExpectedETag) {
 		return deleteResult{}, nextcloud.InvalidArgument
 	}
 	path, _, err := matchedFile(ctx, session, in.Ref, in.ExpectedETag)

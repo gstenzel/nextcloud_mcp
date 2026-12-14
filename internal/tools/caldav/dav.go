@@ -27,12 +27,13 @@ const collectionProperties = `<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:param
 </d:prop></d:propfind>`
 
 type Collection struct {
-	CalendarID     string `json:"calendar_id"`
-	Name           string `json:"name"`
-	Color          string `json:"color,omitempty"`
-	SupportsEvents bool   `json:"supports_events"`
-	SupportsTasks  bool   `json:"supports_tasks"`
-	ReadOnly       *bool  `json:"read_only,omitempty"`
+	CalendarID     string   `json:"calendar_id"`
+	Name           string   `json:"name"`
+	Color          string   `json:"color,omitempty"`
+	SupportsEvents bool     `json:"supports_events"`
+	SupportsTasks  bool     `json:"supports_tasks"`
+	ReadOnly       *bool    `json:"read_only,omitempty"`
+	Components     []string `json:"components"`
 }
 
 type EntityRef struct {
@@ -165,7 +166,7 @@ func xmlRequest(
 }
 
 func collectionFrom(id string, row davResponse) (Collection, bool) {
-	c := Collection{CalendarID: id}
+	c := Collection{CalendarID: id, Components: []string{}}
 	isCalendar := false
 	for _, p := range row.Propstats {
 		if !successful(p.Status) {
@@ -183,6 +184,9 @@ func collectionFrom(id string, row davResponse) (Collection, bool) {
 			c.ReadOnly = &readOnly
 		}
 		for _, k := range p.Prop.ComponentSet.Components {
+			if !slices.Contains(c.Components, k.Name) {
+				c.Components = append(c.Components, k.Name)
+			}
 			c.SupportsEvents = c.SupportsEvents || k.Name == eventKind
 			c.SupportsTasks = c.SupportsTasks || k.Name == taskKind
 		}
@@ -228,12 +232,17 @@ func listCollections(ctx context.Context, s *nextcloud.Session, kind string) (Li
 }
 
 func checkCollection(ctx context.Context, s *nextcloud.Session, id, kind string, write bool) error {
+	_, err := readCollection(ctx, s, id, kind, write)
+	return err
+}
+
+func readCollection(ctx context.Context, s *nextcloud.Session, id, kind string, write bool) (Collection, error) {
 	if !validSegment(id) {
-		return nextcloud.InvalidArgument
+		return Collection{}, nextcloud.InvalidArgument
 	}
 	m, err := xmlRequest(ctx, s, "PROPFIND", home(s, id), "0", collectionProperties)
 	if err != nil {
-		return err
+		return Collection{}, err
 	}
 	for _, row := range m.Responses {
 		if hrefID(s, row.Href, home(s)) != id {
@@ -241,14 +250,14 @@ func checkCollection(ctx context.Context, s *nextcloud.Session, id, kind string,
 		}
 		c, ok := collectionFrom(id, row)
 		if !ok || !c.supports(kind) {
-			return nextcloud.Unsupported
+			return Collection{}, nextcloud.Unsupported
 		}
 		if write && c.ReadOnly != nil && *c.ReadOnly {
-			return nextcloud.Forbidden
+			return Collection{}, nextcloud.Forbidden
 		}
-		return nil
+		return c, nil
 	}
-	return nextcloud.NotFound
+	return Collection{}, nextcloud.NotFound
 }
 
 func report(ctx context.Context, s *nextcloud.Session, collection, kind, rangeXML string) ([]davResponse, error) {

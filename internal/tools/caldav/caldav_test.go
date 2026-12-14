@@ -222,8 +222,7 @@ func TestCalDAVTaskUpdatePreservesAndClears(t *testing.T) {
 		return nextcloud.Response{}, nextcloud.InvalidArgument
 	})
 	raw := json.RawMessage(`{"ref":{"calendar_id":"work","resource_id":"resource.ics"},
-		"expected_etag":"\"v1\"","patch":{"description":null,"status":"COMPLETED"},
-		"human_has_given_approval":true}`)
+		"expected_etag":"\"v1\"","patch":{"description":null,"status":"COMPLETED"}}`)
 	var in TaskUpdate
 	if err := json.Unmarshal(raw, &in); err != nil {
 		t.Fatal(err)
@@ -239,27 +238,22 @@ func TestCalDAVMutationRejectsUnsafeObject(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name, body, tag string
-		confirm         bool
 		want            error
 	}{
-		{name: "wrong type", body: eventFixture, tag: `"v1"`, confirm: true, want: nextcloud.Unsupported},
-		{name: "stale ETag", body: taskFixture, tag: `"v2"`, confirm: true, want: nextcloud.Conflict},
-		{name: "absent confirmation", body: taskFixture, tag: `"v1"`, want: nextcloud.InvalidArgument},
+		{name: "wrong type", body: eventFixture, tag: `"v1"`, want: nextcloud.Unsupported},
+		{name: "stale ETag", body: taskFixture, tag: `"v2"`, want: nextcloud.Conflict},
 		{
-			name: "recurring task", tag: `"v1"`, confirm: true, want: nextcloud.Unsupported,
+			name: "recurring task", tag: `"v1"`, want: nextcloud.Unsupported,
 			body: strings.Replace(taskFixture, "END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO", 1),
 		},
 		{
-			name: "scheduling task", tag: `"v1"`, confirm: true, want: nextcloud.Unsupported,
+			name: "scheduling task", tag: `"v1"`, want: nextcloud.Unsupported,
 			body: strings.Replace(taskFixture, "END:VTODO", "ATTENDEE:mailto:no@example.org\r\nEND:VTODO", 1),
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
-				if !tc.confirm {
-					t.Fatal("sent a request without confirmation")
-				}
 				switch req.Method {
 				case "PROPFIND":
 					return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VTODO"/>`)), nil
@@ -271,7 +265,7 @@ func TestCalDAVMutationRejectsUnsafeObject(t *testing.T) {
 				}
 			})
 			_, err := deleteObject(t.Context(), s, Change{
-				Ref: testRef, ExpectedETag: `"v1"`, HumanHasGivenApproval: tc.confirm,
+				Ref: testRef, ExpectedETag: `"v1"`,
 			}, taskKind)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("error = %v, want %v", err, tc.want)
@@ -283,15 +277,55 @@ func TestCalDAVMutationRejectsUnsafeObject(t *testing.T) {
 func TestCalDAVToolCatalog(t *testing.T) {
 	t.Parallel()
 	defs := Definitions()
-	if len(defs) != 13 {
-		t.Fatalf("found %d definitions, want 13", len(defs))
+	if len(defs) != 23 {
+		t.Fatalf("found %d definitions, want 23", len(defs))
 	}
 	for _, def := range defs {
-		if def.InputSchema == nil || def.OutputSchema == nil || def.NeedsWriteVerification == def.ReadOnly {
+		if def.InputSchema == nil || def.OutputSchema == nil || def.NeedsWriteVerification {
 			t.Fatalf("unexpected policy or schema for %s", def.Name)
 		}
 		if _, err := def.InputSchema.Resolve(nil); err != nil {
 			t.Fatalf("invalid input schema for %s: %v", def.Name, err)
+		}
+		if _, exists := def.InputSchema.Properties["human_has_given_approval"]; exists {
+			t.Fatalf("model self-attestation is not an authorization boundary: %s", def.Name)
+		}
+		if def.ReadOnly && !def.Idempotent {
+			t.Fatalf("read-only definition lacks idempotence: %s", def.Name)
+		}
+	}
+}
+
+func TestCalDAVTaskSchemasAllowExplicitClearing(t *testing.T) {
+	t.Parallel()
+	defs := Definitions()
+	for _, tc := range []struct {
+		name, raw string
+		valid     bool
+	}{
+		{"tasks_set_parent", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","parent":null}`, true},
+		{"tasks_set_parent", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\""}`, false},
+		{"tasks_update", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","patch":{"tags":null,"location":null,"url":null,"due":null}}`, true},
+		{"tasks_update", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","patch":{"tags":["one","two"],"percent_complete":10}}`, true},
+		{"tasks_update", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","patch":{"status":"all"}}`, false},
+		{"tasks_update", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","patch":{"action":"delete"}}`, false},
+		{"tasks_update", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","patch":{"title":"new"},"human_has_given_approval":true}`, false},
+	} {
+		for _, def := range defs {
+			if def.Name != tc.name {
+				continue
+			}
+			schema, err := def.InputSchema.Resolve(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var input any
+			if err := json.Unmarshal([]byte(tc.raw), &input); err != nil {
+				t.Fatal(err)
+			}
+			if err := schema.Validate(input); (err == nil) != tc.valid {
+				t.Fatalf("%s valid=%v: %s: %v", tc.name, tc.valid, tc.raw, err)
+			}
 		}
 	}
 }
@@ -329,7 +363,7 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 			call: func(ctx context.Context, s *nextcloud.Session) (any, error) {
 				title := "Updated event"
 				return eventUpdate(ctx, s, EventUpdate{
-					Ref: testRef, ExpectedETag: `"v1"`, HumanHasGivenApproval: true, Patch: EventPatch{Title: &title},
+					Ref: testRef, ExpectedETag: `"v1"`, Patch: EventPatch{Title: &title},
 				})
 			},
 			check: func(t *testing.T, req nextcloud.Request) {
@@ -343,7 +377,7 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 			name: "delete event", kind: eventKind, before: eventFixture, method: http.MethodDelete,
 			call: func(ctx context.Context, s *nextcloud.Session) (any, error) {
 				return deleteObject(ctx, s, Change{
-					Ref: testRef, ExpectedETag: `"v1"`, HumanHasGivenApproval: true,
+					Ref: testRef, ExpectedETag: `"v1"`,
 				}, eventKind)
 			},
 		},
@@ -371,7 +405,7 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 			name: "complete task", kind: taskKind, before: taskFixture, method: http.MethodPut,
 			call: func(ctx context.Context, s *nextcloud.Session) (any, error) {
 				return taskComplete(ctx, s, Change{
-					Ref: testRef, ExpectedETag: `"v1"`, HumanHasGivenApproval: true,
+					Ref: testRef, ExpectedETag: `"v1"`,
 				})
 			},
 			check: func(t *testing.T, req nextcloud.Request) {
@@ -385,7 +419,7 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 			name: "delete task", kind: taskKind, before: taskFixture, method: http.MethodDelete,
 			call: func(ctx context.Context, s *nextcloud.Session) (any, error) {
 				return deleteObject(ctx, s, Change{
-					Ref: testRef, ExpectedETag: `"v1"`, HumanHasGivenApproval: true,
+					Ref: testRef, ExpectedETag: `"v1"`,
 				}, taskKind)
 			},
 		},

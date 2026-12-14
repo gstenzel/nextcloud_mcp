@@ -21,6 +21,7 @@ import (
 	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
 	"github.com/gstenzel/nextcloud_mcp/internal/observability"
 	"github.com/gstenzel/nextcloud_mcp/internal/tool"
+	servertools "github.com/gstenzel/nextcloud_mcp/internal/tools/server"
 )
 
 type testInput struct {
@@ -197,6 +198,43 @@ func TestCatalogCompilesWithoutPersistence(t *testing.T) {
 		if p.allowed(p.state.Load(), def.Name) {
 			t.Fatalf("tool enabled by default: %s", def.Name)
 		}
+	}
+}
+
+func TestMCPCapabilitiesValidatesNativeNestedJSON(t *testing.T) {
+	t.Parallel()
+	defs := servertools.Definitions()
+	source := &fixturePolicy{enabled: true, clients: []string{"test-client"}, values: map[string]bool{"nextcloud_capabilities": true}}
+	p, err := newPolicy(source, defs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := newMCP(p, func(context.Context, identity.Principal) (*nextcloud.Session, error) {
+		return &nextcloud.Session{Request: func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
+			if req.Method != http.MethodGet || strings.Join(req.Segments, "/") != "ocs/v2.php/cloud/capabilities" {
+				t.Fatal("incorrect capabilities route")
+			}
+			return nextcloud.Response{Status: 200, Body: []byte(`{"ocs":{"meta":{"status":"ok","statuscode":200},"data":{"version":{"string":"35.0.0"},"capabilities":{"core":{"webdav-root":"remote.php/webdav"},"files":{"bigfilechunking":true,"versions":["1.0"],"limit":100,"optional":null}}}}}`)}, nil
+		}}, nil
+	}, "https://cloud.example.test", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(t.Context(), principalKey{}, identity.Principal{Account: "user", ClientID: "test-client"})
+	result := runtime.call(ctx, runtime.tools[0], json.RawMessage(`{}`))
+	if result.IsError {
+		t.Fatalf("native capability groups failed runtime/schema validation: %+v", result)
+	}
+	data, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Version      string                    `json:"server_version"`
+		Capabilities map[string]map[string]any `json:"capabilities"`
+	}
+	if json.Unmarshal(data, &out) != nil || out.Version != "35.0.0" || out.Capabilities["files"]["bigfilechunking"] != true || out.Capabilities["core"]["webdav-root"] != "remote.php/webdav" {
+		t.Fatalf("capabilities content not preserved: %s", data)
 	}
 }
 

@@ -144,10 +144,10 @@ func TestGetRejectsUntrustedMetadataBeforeDAV(t *testing.T) {
 	}
 }
 
-func TestCreatePageIsGatedAndUsesOnlyTitle(t *testing.T) {
+func TestCreatePageIsAvailableAndUsesOnlyTitle(t *testing.T) {
 	t.Parallel()
 	last := Definitions()[4]
-	if !last.NeedsWriteVerification || last.ReadOnly || last.Idempotent {
+	if last.NeedsWriteVerification || last.ReadOnly || last.Idempotent {
 		t.Fatal("unsafe write metadata")
 	}
 	session := &nextcloud.Session{Request: func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {

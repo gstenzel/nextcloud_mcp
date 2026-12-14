@@ -25,6 +25,8 @@ import (
 	"github.com/gstenzel/nextcloud_mcp/internal/tools/files"
 	"github.com/gstenzel/nextcloud_mcp/internal/tools/mail"
 	"github.com/gstenzel/nextcloud_mcp/internal/tools/search"
+	"github.com/gstenzel/nextcloud_mcp/internal/tools/server"
+	"github.com/gstenzel/nextcloud_mcp/internal/tools/shares"
 )
 
 type Service struct {
@@ -288,6 +290,9 @@ func rateLimited(w http.ResponseWriter) {
 func definitions() []tool.Definition {
 	defs := files.Definitions()
 	defs = append(defs, search.Definitions([]string{"files"})...)
+	defs = append(defs, search.AppDefinitions()...)
+	defs = append(defs, server.Definitions()...)
+	defs = append(defs, shares.Definitions()...)
 	defs = append(defs, mail.Definitions()...)
 	defs = append(defs, caldav.Definitions()...)
 	defs = append(defs, collectives.Definitions()...)

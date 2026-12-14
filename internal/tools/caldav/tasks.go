@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -20,35 +21,46 @@ const (
 )
 
 type Task struct {
-	CalendarID      string `json:"calendar_id"`
-	ResourceID      string `json:"resource_id"`
-	UID             string `json:"uid"`
-	ETag            string `json:"etag"`
-	Title           string `json:"title"`
-	Description     string `json:"description,omitempty"`
-	Due             string `json:"due,omitempty"`
-	Start           string `json:"start,omitempty"`
-	Status          string `json:"status"`
-	PercentComplete *int   `json:"percent_complete,omitempty"`
-	Priority        *int   `json:"priority,omitempty"`
-	CompletedAt     string `json:"completed_at,omitempty"`
-	RelatedTo       string `json:"related_to,omitempty"`
+	CalendarID      string   `json:"calendar_id"`
+	ResourceID      string   `json:"resource_id"`
+	UID             string   `json:"uid"`
+	ETag            string   `json:"etag"`
+	Title           string   `json:"title"`
+	Description     string   `json:"description,omitempty"`
+	Due             string   `json:"due,omitempty"`
+	Start           string   `json:"start,omitempty"`
+	Status          string   `json:"status"`
+	PercentComplete *int     `json:"percent_complete,omitempty"`
+	Priority        *int     `json:"priority,omitempty"`
+	CompletedAt     string   `json:"completed_at,omitempty"`
+	RelatedTo       string   `json:"related_to,omitempty"`
+	Location        string   `json:"location,omitempty"`
+	URL             string   `json:"url,omitempty"`
+	Tags            []string `json:"tags,omitempty"`
+	Recurring       bool     `json:"recurring"`
 }
 
 type TaskList struct {
-	CalendarID string `json:"calendar_id" jsonschema:"Identifier returned by tasks_list_lists."`
-	Status     string `json:"status,omitempty" jsonschema:"One of all, open, or completed. Open includes needs-action and in-process."`
-	DueBefore  string `json:"due_before,omitempty" jsonschema:"Exclusive RFC3339 or YYYY-MM-DD cutoff. A date compares calendar dates."`
-	Limit      *int   `json:"limit,omitempty" jsonschema:"Maximum number of results, from 1 to 100. Defaults to 20."`
+	CalendarID string   `json:"calendar_id" jsonschema:"Identifier returned by tasks_list_lists."`
+	Status     string   `json:"status,omitempty" jsonschema:"One of all, open, or completed. Open includes needs-action and in-process."`
+	DueBefore  string   `json:"due_before,omitempty" jsonschema:"Exclusive RFC3339 or YYYY-MM-DD cutoff. A date compares calendar dates."`
+	Query      string   `json:"query,omitempty" jsonschema:"Case-insensitive text in the title or description."`
+	ParentUID  string   `json:"parent_uid,omitempty" jsonschema:"Only immediate children of this task UID in the same list. This is hierarchy, not a blocking dependency."`
+	Tags       []string `json:"tags,omitempty" jsonschema:"Require all these tags, matched exactly."`
+	Limit      *int     `json:"limit,omitempty" jsonschema:"Maximum number of results, from 1 to 100. Defaults to 20."`
 }
 
 type TaskCreate struct {
-	CalendarID  string `json:"calendar_id" jsonschema:"Identifier returned by tasks_list_lists."`
-	Title       string `json:"title" jsonschema:"Nonempty task title."`
-	Description string `json:"description,omitempty"`
-	Due         string `json:"due,omitempty" jsonschema:"RFC3339 with an offset, or YYYY-MM-DD."`
-	Start       string `json:"start,omitempty" jsonschema:"RFC3339 with an offset, or YYYY-MM-DD."`
-	Priority    *int   `json:"priority,omitempty" jsonschema:"Priority from 0 to 9, with 1 the highest priority."`
+	CalendarID  string     `json:"calendar_id" jsonschema:"Identifier returned by tasks_list_lists."`
+	Title       string     `json:"title" jsonschema:"Nonempty task title."`
+	Description string     `json:"description,omitempty"`
+	Due         string     `json:"due,omitempty" jsonschema:"RFC3339 with an offset, or YYYY-MM-DD."`
+	Start       string     `json:"start,omitempty" jsonschema:"RFC3339 with an offset, or YYYY-MM-DD."`
+	Priority    *int       `json:"priority,omitempty" jsonschema:"Priority from 0 to 9, with 1 the highest priority."`
+	Location    string     `json:"location,omitempty"`
+	URL         string     `json:"url,omitempty" jsonschema:"Optional http or https link associated with the task."`
+	Tags        []string   `json:"tags,omitempty" jsonschema:"Up to 32 nonempty tags."`
+	Parent      *EntityRef `json:"parent,omitempty" jsonschema:"Optional open parent task in the same task list."`
 }
 
 // nullable distinguishes an omitted field from one explicitly cleared with null.
@@ -72,20 +84,22 @@ func (n *nullable[T]) UnmarshalJSON(data []byte) error {
 }
 
 type TaskPatch struct {
-	Title           *string          `json:"title,omitempty"`
-	Description     nullable[string] `json:"description,omitempty"`
-	Due             nullable[string] `json:"due,omitempty"`
-	Start           nullable[string] `json:"start,omitempty"`
-	Priority        nullable[int]    `json:"priority,omitempty"`
-	PercentComplete nullable[int]    `json:"percent_complete,omitempty"`
-	Status          *string          `json:"status,omitempty"`
+	Title           *string            `json:"title,omitempty"`
+	Description     nullable[string]   `json:"description,omitempty"`
+	Due             nullable[string]   `json:"due,omitempty"`
+	Start           nullable[string]   `json:"start,omitempty"`
+	Priority        nullable[int]      `json:"priority,omitempty"`
+	PercentComplete nullable[int]      `json:"percent_complete,omitempty"`
+	Status          *string            `json:"status,omitempty"`
+	Location        nullable[string]   `json:"location,omitempty"`
+	URL             nullable[string]   `json:"url,omitempty"`
+	Tags            nullable[[]string] `json:"tags,omitempty"`
 }
 
 type TaskUpdate struct {
-	Ref                   EntityRef `json:"ref"`
-	ExpectedETag          string    `json:"expected_etag"`
-	Patch                 TaskPatch `json:"patch"`
-	HumanHasGivenApproval bool      `json:"human_has_given_approval"`
+	Ref          EntityRef `json:"ref"`
+	ExpectedETag string    `json:"expected_etag"`
+	Patch        TaskPatch `json:"patch"`
 }
 
 func taskList(ctx context.Context, s *nextcloud.Session, in TaskList) (List[Task], error) {
@@ -97,6 +111,9 @@ func taskList(ctx context.Context, s *nextcloud.Session, in TaskList) (List[Task
 	switch in.Status {
 	case "", "all", "open", "completed":
 	default:
+		return out, nextcloud.InvalidArgument
+	}
+	if validateText(in.Query, 1024, false) != nil || validateText(in.ParentUID, 1024, false) != nil || validateTags(in.Tags) != nil {
 		return out, nextcloud.InvalidArgument
 	}
 	var cutoff calendarTime
@@ -131,6 +148,9 @@ func taskList(ctx context.Context, s *nextcloud.Session, in TaskList) (List[Task
 			continue
 		}
 		if !taskMatches(item, cutoff, in.Status) {
+			continue
+		}
+		if in.ParentUID != "" && item.RelatedTo != in.ParentUID || !matchesTaskText(item, in.Query, in.Tags) {
 			continue
 		}
 		if len(out.Items) == limit {
@@ -215,8 +235,12 @@ func toTask(ref EntityRef, tag string, o calendarObject) (Task, error) {
 	if err != nil {
 		return Task{}, err
 	}
-	title, description, related := c.text("SUMMARY"), c.text("DESCRIPTION"), c.text("RELATED-TO")
+	title, description, related := c.text("SUMMARY"), c.text("DESCRIPTION"), taskParent(c)
 	if !boundedOutput(title, description, related) {
+		return Task{}, nextcloud.SizeLimit
+	}
+	location, taskURL, tags := c.text("LOCATION"), c.prop("URL").value, taskTags(c)
+	if len(location) > 1024 || len(taskURL) > 2048 || validateTags(tags) != nil {
 		return Task{}, nextcloud.SizeLimit
 	}
 	status := taskStatus(c)
@@ -235,6 +259,7 @@ func toTask(ref EntityRef, tag string, o calendarObject) (Task, error) {
 		Title: title, Description: description, Due: due.String(), Start: start.String(), Status: status,
 		PercentComplete: optionalInt(c.prop("PERCENT-COMPLETE").value, 100),
 		Priority:        optionalInt(c.prop("PRIORITY").value, 9), CompletedAt: completed.String(), RelatedTo: related,
+		Location: location, URL: taskURL, Tags: tags, Recurring: o.recurring,
 	}, nil
 }
 
@@ -250,6 +275,9 @@ func taskCreate(ctx context.Context, s *nextcloud.Session, in TaskCreate) (Task,
 	p := TaskPatch{
 		Title: &in.Title, Description: nullable[string]{Present: true, Value: &in.Description},
 		Priority: nullable[int]{Present: in.Priority != nil, Value: in.Priority},
+		Location: nullable[string]{Present: in.Location != "", Value: &in.Location},
+		URL:      nullable[string]{Present: in.URL != "", Value: &in.URL},
+		Tags:     nullable[[]string]{Present: len(in.Tags) > 0, Value: &in.Tags},
 	}
 	if in.Start != "" {
 		p.Start = nullable[string]{Present: true, Value: &in.Start}
@@ -265,6 +293,20 @@ func taskCreate(ctx context.Context, s *nextcloud.Session, in TaskCreate) (Task,
 	o.main.setValue("STATUS", taskOpen)
 	if err := applyTaskPatch(o, p); err != nil {
 		return Task{}, err
+	}
+	if in.Parent != nil {
+		if !validRef(*in.Parent) || in.Parent.CalendarID != in.CalendarID {
+			return Task{}, nextcloud.InvalidArgument
+		}
+		parent, _, err := getObject(ctx, s, *in.Parent, taskKind, false)
+		if err != nil {
+			return Task{}, err
+		}
+		status := taskStatus(parent.main)
+		if !parent.mutable() || status != taskOpen && status != taskDoing {
+			return Task{}, nextcloud.Unsupported
+		}
+		setTaskParent(o.main, parent.main.text("UID"))
 	}
 	if err := checkCollection(ctx, s, in.CalendarID, taskKind, true); err != nil {
 		return Task{}, err
@@ -285,6 +327,18 @@ func validateTaskPatch(p TaskPatch) error {
 		if err := validateText(*p.Description.Value, 8192, false); err != nil {
 			return err
 		}
+	}
+	if p.Location.Value != nil && validateText(*p.Location.Value, 1024, false) != nil {
+		return nextcloud.InvalidArgument
+	}
+	if p.URL.Value != nil && *p.URL.Value != "" {
+		u, err := url.Parse(*p.URL.Value)
+		if err != nil || len(*p.URL.Value) > 2048 || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			return nextcloud.InvalidArgument
+		}
+	}
+	if p.Tags.Value != nil && validateTags(*p.Tags.Value) != nil {
+		return nextcloud.InvalidArgument
 	}
 	for _, field := range []nullable[string]{p.Start, p.Due} {
 		if field.Value == nil {
@@ -336,6 +390,26 @@ func applyTaskPatch(o calendarObject, p TaskPatch) error {
 	if p.Description.Present {
 		c.remove("DESCRIPTION")
 		updateText(c, "DESCRIPTION", p.Description.Value)
+	}
+	if p.Location.Present {
+		c.remove("LOCATION")
+		updateText(c, "LOCATION", p.Location.Value)
+	}
+	if p.URL.Present {
+		c.remove("URL")
+		if p.URL.Value != nil && *p.URL.Value != "" {
+			c.setValue("URL", *p.URL.Value)
+		}
+	}
+	if p.Tags.Present {
+		c.remove("CATEGORIES")
+		if p.Tags.Value != nil && len(*p.Tags.Value) != 0 {
+			values := make([]string, len(*p.Tags.Value))
+			for i, tag := range *p.Tags.Value {
+				values[i] = textEscape.Replace(tag)
+			}
+			c.setValue("CATEGORIES", strings.Join(values, ","))
+		}
 	}
 	updateInt(c, "PRIORITY", p.Priority)
 	return updateProgress(c, p)
@@ -400,7 +474,7 @@ func taskUpdate(ctx context.Context, s *nextcloud.Session, in TaskUpdate) (Task,
 		return Task{}, err
 	}
 	o, err := checkedMutation(ctx, s, Change{
-		Ref: in.Ref, ExpectedETag: in.ExpectedETag, HumanHasGivenApproval: in.HumanHasGivenApproval,
+		Ref: in.Ref, ExpectedETag: in.ExpectedETag,
 	}, taskKind)
 	if err != nil {
 		return Task{}, err
@@ -429,4 +503,64 @@ func saveTask(ctx context.Context, s *nextcloud.Session, ref EntityRef, obj cale
 	}
 	out.ETag, err = putObject(ctx, s, ref, obj, expected)
 	return out, err
+}
+
+func matchesTaskText(item Task, query string, tags []string) bool {
+	if query != "" && !strings.Contains(strings.ToLower(item.Title+"\n"+item.Description), strings.ToLower(query)) {
+		return false
+	}
+	for _, want := range tags {
+		found := false
+		for _, have := range item.Tags {
+			found = found || want == have
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func validateTags(tags []string) error {
+	if len(tags) > 32 {
+		return nextcloud.InvalidArgument
+	}
+	seen := map[string]bool{}
+	for _, tag := range tags {
+		if validateText(tag, 128, true) != nil || strings.ContainsAny(tag, "\r\n") || seen[tag] {
+			return nextcloud.InvalidArgument
+		}
+		seen[tag] = true
+	}
+	return nil
+}
+
+// CATEGORIES is a list of escaped TEXT values; an escaped comma is not a separator.
+func taskTags(c *component) []string {
+	var result []string
+	seen := map[string]bool{}
+	for _, p := range c.props {
+		if p.name != "CATEGORIES" {
+			continue
+		}
+		start, escaped := 0, false
+		for i := 0; i <= len(p.value); i++ {
+			if i == len(p.value) || p.value[i] == ',' && !escaped {
+				tag := textUnescape.Replace(p.value[start:i])
+				if tag != "" && !seen[tag] {
+					result = append(result, tag)
+					seen[tag] = true
+				}
+				start = i + 1
+			}
+			if i < len(p.value) {
+				if p.value[i] == '\\' && !escaped {
+					escaped = true
+				} else {
+					escaped = false
+				}
+			}
+		}
+	}
+	return result
 }

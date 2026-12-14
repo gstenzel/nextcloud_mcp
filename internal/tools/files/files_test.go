@@ -46,7 +46,7 @@ func davFixture(href string, id int64, folder bool, length int64) string {
 
 func TestDefinitions(t *testing.T) {
 	t.Parallel()
-	const expected = 13
+	const expected = 14
 	definitions := Definitions()
 	if len(definitions) != expected {
 		t.Fatalf("got %d definitions, want %d", len(definitions), expected)
@@ -57,7 +57,7 @@ func TestDefinitions(t *testing.T) {
 			t.Fatalf("duplicate tool %s", definition.Name)
 		}
 		names[definition.Name] = true
-		if definition.NeedsWriteVerification == definition.ReadOnly {
+		if definition.NeedsWriteVerification {
 			t.Fatalf("invalid activation metadata for %s", definition.Name)
 		}
 		if _, err := definition.InputSchema.Resolve(nil); err != nil {

@@ -10,6 +10,10 @@ Initial public source version of the standalone Go ExApp. GitHub Actions builds 
 - Administrator-controlled OAuth client IDs and individual tools in Nextcloud's Declarative Settings at `/settings/admin/declarative_settings`.
 - Default-off tool selection with checks for discovery, execution and downstream operations; bounded settings caches fail closed.
 - Read tools for Files, Unified Search, Mail, Calendar, Tasks and Collectives. File tools include bounded Office/ODT text extraction and binary chunk downloads.
+- Source-checked, default-off file CRUD/copy/move and exact text editing, local/public sharing, Collectives page/content/trash management, broader app-provider search and capability discovery.
+- Mail draft/reply/forward, attachment, flag/move/trash/delete and send/outbox workflows, with explicit draft identities, delivery states and version-sensitive API limits.
+- Calendar occurrence expansion and native accessible-calendar free/busy, calendar metadata and event moves; task hierarchy, task-list management and conditional task moves.
+- Passive MCP prompts for inbox review, reply drafting and day planning, visible only with their required tools. API source/fixture coverage and a tool-design decision document.
 - Structured JSON logs on stdout with `NCMCP_LOG_LEVEL`, excluding credentials, message/document bodies and tool arguments/results.
 - Server-generated request IDs across HTTP/MCP events, safe handler-panic recovery, and policy change/recovery diagnostics.
 - OCI image metadata and bundled project, Go runtime/module and FRP license files.
@@ -29,11 +33,14 @@ Initial public source version of the standalone Go ExApp. GitHub Actions builds 
 - Documentation describes ChatGPT's required tool-list reload after changes and distinguishes automated and targeted live verification from fresh-installation acceptance.
 - The settings form keeps the corrected `tool_settings` ID so Nextcloud's form-ID handling does not silently discard saved choices.
 - Expired discovery snapshots are not reused when a slow request body outlives the policy cache.
+- Verified mutation adapters are selectable individually while missing/new tool settings remain disabled. Existing Files-only Search grants keep their scope.
+- Removed model-supplied approval booleans from write schemas; actual client/user/tool policy remains enforced at discovery, execution and each upstream request.
 
 ### Limitations
 
 - PDF text extraction is unavailable. Office/ODT extraction and binary reads have explicit size limits.
-- Mutation adapters awaiting API write verification remain unavailable, even if a stored policy entry enables them. No Mail send tool is implemented.
+- Write verification uses official source contracts and synthetic fixtures, not real Nextcloud mutations or email delivery. AppAPI and optional-app versions require deployment acceptance. Writes are not automatically retried; uncertain outcomes require inspection.
+- Mail internal draft/message/outbox APIs are version-sensitive; local and IMAP identities can change. Scheduling/queued outcomes are distinct from successful delivery.
 - Individual user/grant revocation is not observed immediately by local JWT verification; short access-token lifetimes are required for an appropriate revocation window.
 - The development manifest uses the rolling GHCR `main` tag. A published version tag and completed installation checks are required before App Store submission.
 - Managed fresh-installation acceptance, Nextcloud certificate registration and actual App Store submission remain pending. Metadata passes the Store's preprocessing and XSD-validation sequence; required routes remain in the signed original archive.

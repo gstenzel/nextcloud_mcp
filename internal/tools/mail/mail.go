@@ -103,16 +103,36 @@ func Definitions() []tool.Definition {
 		tool.New(read("mail_get_message", "Read a mail body as text and list attachment IDs. Nextcloud may cache the body."), getMessage),
 		tool.New(read("mail_get_thread", "List messages and available snippets in a thread without fetching each body."), getThread),
 		tool.New(read("mail_download_attachment", "Download one small attachment as base64 from the specified message."), downloadAttachment),
-		tool.New(tool.Definition{
-			Name: "mail_create_draft", App: "Mail",
-			Description:            "Create a plain text draft for manual sending in Nextcloud Mail.",
-			NeedsWriteVerification: true,
-		}, createDraft),
+		tool.New(read("mail_list_drafts", "List synchronized IMAP drafts for an account and return structured draft refs. Local unsynchronized drafts are not exposed by Nextcloud's list API."), listDrafts),
+		tool.New(read("mail_get_draft", "Read a supported IMAP draft's original MIME bodies and attachment refs. Local draft reads, encrypted/signed MIME, aliases and unpreservable MIME return unsupported."), getDraft),
+		tool.New(writeDefinition("mail_create_draft", "Create a draft without sending. Plain text creates a persistent IMAP draft; HTML and replies create local drafts with an explicit migration warning. Return and retain the structured ref.", false, false), createDraft),
+		tool.New(writeDefinition("mail_update_draft", "Update typed draft fields while preserving represented bodies and attachments. IMAP updates create and verify a replacement before moving the original to Trash; simple drafts remain in IMAP. A local draft requires its complete replacement snapshot. Use the returned ref; inspect partial results.", true, false), updateDraft),
+		tool.New(writeDefinition("mail_delete_draft", "Delete a local draft, or move an IMAP draft to the configured Trash after verifying it is still a draft. Never sends mail.", true, false), deleteDraft),
+		tool.New(writeDefinition("mail_reply_draft", "Create a reply draft with verified Reply-To recipients and RFC threading. reply_all also includes original To/Cc, excluding the primary account address. Does not send or quote original content. Local migration limitations are returned.", false, false), replyDraft),
+		tool.New(writeDefinition("mail_forward_draft", "Create a forward draft with the complete original message attached as EML. Preserves its original attachments. Source and destination account must match. Does not send.", false, false), forwardDraft),
+		tool.New(writeDefinition("mail_attach_file", "Copy one Nextcloud file into a draft attachment. Preserves the complete draft and existing attachments; local refs require a complete snapshot. Complex IMAP drafts become local and the original moves to Trash.", true, false), attachFile),
+		tool.New(writeDefinition("mail_remove_attachment", "Remove one exact attachment from a draft while preserving the other content. Local refs require a complete snapshot. Returns the replacement ref and any partial transition.", true, false), removeAttachment),
+		tool.New(writeDefinition("mail_save_attachment", "Save one declared mail attachment to an existing Nextcloud Files directory. Nextcloud chooses an unused filename; list the directory to discover the resulting path.", false, false), saveAttachment),
+		tool.New(writeDefinition("mail_send", "Send a new message through Mail's public OCS API. File attachments require a verified non-delegated account; plain sends may use delegated accounts. This is external communication. Returns sent, retrying, failed, or unknown. Never blindly retry; upstream may retain and retry the outgoing message. Does not consume a draft.", false, false), sendMail),
+		tool.New(writeDefinition("mail_send_draft", "Enqueue an existing draft for Nextcloud background delivery now or at send_at. queued is not sent. Local IDs are converted to outbox IDs; IMAP contents are copied into a paused outbox, then the original moves to Trash before scheduling. Return outbox refs on recoverable partial outcomes; never resubmit a send.", true, false), sendDraft),
+		tool.New(read("mail_list_outbox", "List pending outgoing messages for accounts owned by the current user, with truthful delivery/retry states. Delegated accounts are excluded. Sent messages normally disappear from Outbox; absence does not prove delivery."), listOutbox),
+		tool.New(read("mail_get_outbox", "Read one outgoing message and distinguish queued, retrying, SMTP sent, paused, failed and unknown outcomes. Does not retry or change delivery."), getOutbox),
+		tool.New(writeDefinition("mail_reschedule_outbox", "Set a future send time on an untouched paused or safely future outgoing message. Rejects due, retrying, sent or uncertain messages because upstream updates reset delivery state. Preserves content and attachments.", true, false), rescheduleOutbox),
+		tool.New(writeDefinition("mail_cancel_outbox", "Delete an untouched paused or safely future outgoing message and its attachments. Rejects due, retrying, sent and uncertain states. Not an email recall; Nextcloud does not offer atomic conditional cancellation.", true, false), cancelOutbox),
+		tool.New(writeDefinition("mail_set_flags", "Set seen, flagged or answered to explicit booleans on one message. Omitted flags remain unchanged.", false, true), setFlags),
+		tool.New(writeDefinition("mail_move_message", "Move one message to a mailbox. The old message ID becomes stale; upstream returns no destination message ID. List the destination before further operations.", true, false), moveMessage),
+		tool.New(writeDefinition("mail_archive_message", "Move one message into the account's configured Archive mailbox. Returns unsupported if Archive is not configured.", true, false), archiveMessage),
+		tool.New(writeDefinition("mail_trash_message", "Move one message to the configured Trash. Already trashed messages are left unchanged; this tool never permanently deletes them.", true, false), trashMessage),
+		tool.New(writeDefinition("mail_delete_message", "Permanently expunge a message only after verifying that it is already in the account's configured Trash. Use mail_trash_message first for other mailboxes.", true, false), deleteMessage),
 	}
 }
 
 func read(name, description string) tool.Definition {
-	return tool.Definition{Name: name, App: "Mail", Description: description, ReadOnly: true}
+	return tool.Definition{Name: name, App: "Mail", Description: description, ReadOnly: true, Idempotent: true}
+}
+
+func writeDefinition(name, description string, destructive, idempotent bool) tool.Definition {
+	return tool.Definition{Name: name, App: "Mail", Description: description, Destructive: destructive, Idempotent: idempotent}
 }
 
 func getJSON(ctx context.Context, s *nextcloud.Session, query url.Values, out any, path ...string) error {

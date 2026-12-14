@@ -35,18 +35,18 @@ type calendarObject struct {
 	recurring bool
 }
 
-func parseObject(raw string, kind string) (calendarObject, error) {
+func parseCalendar(raw string) (*component, error) {
 	if len(raw) > maxObject {
-		return calendarObject{}, nextcloud.SizeLimit
+		return nil, nextcloud.SizeLimit
 	}
 	if !utf8.ValidString(raw) || strings.ContainsRune(raw, 0) {
-		return calendarObject{}, nextcloud.Unavailable
+		return nil, nextcloud.Unavailable
 	}
 
 	// XML calendar-data normalizes CRLF to LF before this parser sees it.
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	if strings.ContainsRune(raw, '\r') {
-		return calendarObject{}, nextcloud.Unavailable
+		return nil, nextcloud.Unavailable
 	}
 	raw = strings.ReplaceAll(raw, "\n ", "")
 	raw = strings.ReplaceAll(raw, "\n\t", "")
@@ -55,12 +55,12 @@ func parseObject(raw string, kind string) (calendarObject, error) {
 	for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
 		p, ok := splitProperty(line)
 		if !ok {
-			return calendarObject{}, nextcloud.Unavailable
+			return nil, nextcloud.Unavailable
 		}
 		switch p.name {
 		case "BEGIN":
 			if p.params != "" || !validName(p.value) || len(stack) == 8 {
-				return calendarObject{}, nextcloud.Unavailable
+				return nil, nextcloud.Unavailable
 			}
 			child := &component{kind: strings.ToUpper(p.value)}
 			if len(stack) != 0 {
@@ -68,28 +68,35 @@ func parseObject(raw string, kind string) (calendarObject, error) {
 				parent.children = append(parent.children, child)
 			} else {
 				if calendar != nil || child.kind != "VCALENDAR" {
-					return calendarObject{}, nextcloud.Unavailable
+					return nil, nextcloud.Unavailable
 				}
 				calendar = child
 			}
 			stack = append(stack, child)
 		case "END":
 			if len(stack) == 0 || p.params != "" || !strings.EqualFold(stack[len(stack)-1].kind, p.value) {
-				return calendarObject{}, nextcloud.Unavailable
+				return nil, nextcloud.Unavailable
 			}
 			stack = stack[:len(stack)-1]
 		default:
 			if len(stack) == 0 {
-				return calendarObject{}, nextcloud.Unavailable
+				return nil, nextcloud.Unavailable
 			}
 			c := stack[len(stack)-1]
 			c.props = append(c.props, p)
 		}
 	}
 	if len(stack) != 0 || calendar == nil || calendar.prop("VERSION").value != "2.0" {
-		return calendarObject{}, nextcloud.Unavailable
+		return nil, nextcloud.Unavailable
 	}
+	return calendar, nil
+}
 
+func parseObject(raw string, kind string) (calendarObject, error) {
+	calendar, err := parseCalendar(raw)
+	if err != nil {
+		return calendarObject{}, err
+	}
 	obj := calendarObject{calendar: calendar}
 	for _, child := range calendar.children {
 		if child.kind == "VTIMEZONE" {
@@ -106,7 +113,7 @@ func parseObject(raw string, kind string) (calendarObject, error) {
 			return calendarObject{}, nextcloud.Unsupported
 		}
 		obj.main = child
-		obj.recurring = obj.recurring || child.has("RRULE") || child.has("RDATE") || child.has("EXDATE")
+		obj.recurring = obj.recurring || child.has("RRULE") || child.has("RDATE") || child.has("EXDATE") || child.has("EXRULE")
 	}
 	if obj.main == nil {
 		return calendarObject{}, nextcloud.Unsupported

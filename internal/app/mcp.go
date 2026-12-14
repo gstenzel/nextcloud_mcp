@@ -78,7 +78,7 @@ func (r *mcpRuntime) getServer(_ *http.Request) *mcp.Server {
 		return r.server
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "nc-mcp", Title: "MCP Server", Version: "0.2.0"}, &mcp.ServerOptions{
-		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}, Prompts: &mcp.PromptCapabilities{}},
 	})
 	server.AddReceivingMiddleware(r.logMethods)
 	for _, item := range r.tools {
@@ -96,6 +96,18 @@ func (r *mcpRuntime) getServer(_ *http.Request) *mcp.Server {
 			},
 		}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return r.call(ctx, item, req.Params.Arguments), nil
+		})
+	}
+	for _, definition := range workflowPrompts() {
+		available := true
+		for _, name := range definition.tools {
+			available = available && r.policy.allowed(current, name)
+		}
+		if !available {
+			continue
+		}
+		server.AddPrompt(definition.prompt, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+			return r.prompt(ctx, definition, req.Params.Arguments)
 		})
 	}
 	r.state, r.server = current, server
@@ -216,7 +228,7 @@ func (r *mcpRuntime) logMethods(next mcp.MethodHandler) mcp.MethodHandler {
 			// Method names are also untrusted input. Report only known protocol
 			// operations; never serialize request parameters, results, or errors.
 			switch method {
-			case "initialize", "notifications/initialized", "ping", "tools/list", "tools/call":
+			case "initialize", "notifications/initialized", "ping", "tools/list", "tools/call", "prompts/list", "prompts/get":
 			default:
 				method = "other"
 			}

@@ -271,6 +271,13 @@ func (c *Client) RegisterSettings(ctx context.Context, definitions []tool.Defini
 		if definition.App != "" {
 			label += " (" + definition.App + ")"
 		}
+		if definition.ReadOnly {
+			label += " — read"
+		} else if definition.Destructive {
+			label += " — changes or deletes existing data"
+		} else {
+			label += " — write"
+		}
 		options = append(options, option{Name: label, Value: definition.Name})
 	}
 	slices.SortFunc(options, func(a, b option) int { return strings.Compare(a.Value, b.Value) })
@@ -280,7 +287,7 @@ func (c *Client) RegisterSettings(ctx context.Context, definitions []tool.Defini
 		"description": "Enable Nextcloud's OpenID Connect Provider, register your OAuth client, then allow its exact client ID and select tools below. MCP resource URL: " + resourceURL + ". See Administration > Overview for setup warnings. Only explicitly allowed clients and enabled tools can access Nextcloud. Changes apply within two seconds. Reload the tool list in ChatGPT after changing tools.",
 		"fields": []any{map[string]any{
 			"id": PolicyKey, "title": "Enabled MCP tools", "type": "multi-checkbox",
-			"description": "Disabled tools cannot be listed or executed. Tools awaiting API write verification are omitted.",
+			"description": "Select each operation independently. A write tool grants its documented effects, including sending mail or creating public links where stated. Disabled tools cannot be listed or executed. New tools remain disabled; adapters awaiting contract verification are omitted.",
 			"default":     defaults, "options": options,
 		}, map[string]any{
 			"id": ClientIDsKey, "title": "Allowed OAuth client IDs", "type": "text",
