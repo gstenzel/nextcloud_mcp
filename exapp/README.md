@@ -147,9 +147,9 @@ All tools start disabled. For the first test, enable the following read tools wh
 - `tasks_list_lists`
 - `collectives_list` if Collectives is installed and the user has access
 
-Each process caches client and tool settings for up to two seconds and rechecks them before requests and upstream operations; an expired cache requires a fresh settings fetch. Missing/new tools remain disabled. Source-verified writes are independently selectable; any adapter still awaiting contract verification remains omitted and blocked independently of a stored value. The [API coverage matrix](../docs/api-coverage.md) distinguishes fixtures from live acceptance. An unavailable or malformed settings source fails closed after the bounded cache lifetime.
+Each process caches client and tool settings for up to two seconds and rechecks them before requests and upstream operations; an expired cache requires a fresh settings fetch. Missing/new tools remain disabled. Every registered tool is independently selectable, including writes; no additional verification gate overrides administrator grants. The [API coverage matrix](../docs/api-coverage.md) distinguishes fixtures from live acceptance. An unavailable or malformed settings source fails closed after the bounded cache lifetime.
 
-If upgrading an existing deployment and the client-ID field is missing, disable and re-enable the ExApp once to register the new form. Its form ID is `tool_settings`; existing tool selections in `tool_status` are retained. Enter the IDs before trying OAuth/MCP again. See the [complete upgrade procedure](../README.md#upgrading-an-existing-exapp-deployment).
+When upgrading an already enabled deployment, startup refreshes the registered form even without an enable callback. Reload the settings page and check the displayed build version and available-tool count. Registration keeps form ID `tool_settings` and does not change `tool_status` or `oidc_client_ids`. If registration fails, the process logs the error and retries every ten seconds; the normal disable/re-enable callback also registers the form. See the [complete upgrade procedure](../README.md#upgrading-an-existing-exapp-deployment).
 
 After any tool change, **reload the tool list in ChatGPT's configuration for this app**. The server enforces the new policy even when the client's displayed list is stale.
 

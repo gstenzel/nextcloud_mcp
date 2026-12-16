@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/gstenzel/nextcloud_mcp/appinfo"
 	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
 	"github.com/gstenzel/nextcloud_mcp/internal/tool"
 )
@@ -257,9 +259,6 @@ func (c *Client) RegisterSettings(ctx context.Context, definitions []tool.Defini
 	options := make([]option, 0, len(definitions))
 	defaults := make(map[string]bool)
 	for _, definition := range definitions {
-		if definition.NeedsWriteVerification {
-			continue
-		}
 		if !nameOK(definition.Name) {
 			return ErrConfiguration
 		}
@@ -284,10 +283,10 @@ func (c *Client) RegisterSettings(ctx context.Context, definitions []tool.Defini
 	form := map[string]any{
 		"id": FormID, "section_type": "admin", "section_id": "declarative_settings",
 		"title": "MCP Server", "priority": 10,
-		"description": "Enable Nextcloud's OpenID Connect Provider, register your OAuth client, then allow its exact client ID and select tools below. MCP resource URL: " + resourceURL + ". See Administration > Overview for setup warnings. Only explicitly allowed clients and enabled tools can access Nextcloud. Changes apply within two seconds. Reload the tool list in ChatGPT after changing tools.",
+		"description": fmt.Sprintf("MCP Server version %s. %d tools available for administrator selection. Enable Nextcloud's OpenID Connect Provider, register your OAuth client, then allow its exact client ID and select tools below. MCP resource URL: %s. See Administration > Overview for setup warnings. Only explicitly allowed OAuth clients and enabled tools can access Nextcloud. Changes apply within two seconds. Reload the tool list in ChatGPT after changing tools.", appinfo.Version(), len(options), resourceURL),
 		"fields": []any{map[string]any{
 			"id": PolicyKey, "title": "Enabled MCP tools", "type": "multi-checkbox",
-			"description": "Select each operation independently. A write tool grants its documented effects, including sending mail or creating public links where stated. Disabled tools cannot be listed or executed. New tools remain disabled; adapters awaiting contract verification are omitted.",
+			"description": "Select each operation independently. A write tool grants its documented effects, including sending mail or creating public links where stated. Disabled tools cannot be listed or executed. New tools remain disabled until explicitly enabled by an administrator.",
 			"default":     defaults, "options": options,
 		}, map[string]any{
 			"id": ClientIDsKey, "title": "Allowed OAuth client IDs", "type": "text",

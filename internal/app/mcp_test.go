@@ -17,6 +17,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gstenzel/nextcloud_mcp/appinfo"
 	"github.com/gstenzel/nextcloud_mcp/internal/identity"
 	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
 	"github.com/gstenzel/nextcloud_mcp/internal/observability"
@@ -389,5 +390,73 @@ func TestMCPDiscoveryDoesNotReuseExpiredSnapshot(t *testing.T) {
 	listed, err = session.ListTools(t.Context(), nil)
 	if err != nil || len(listed.Tools) != 0 {
 		t.Fatalf("expired catalog exposed: %v, %v", listed, err)
+	}
+}
+
+func TestAdminCanDiscoverEveryRegisteredTool(t *testing.T) {
+	t.Parallel()
+	defs := definitions()
+	if len(defs) != 88 {
+		t.Fatalf("unexpected catalog count: %d", len(defs))
+	}
+	values := map[string]bool{"unknown_tool": true}
+	for _, def := range defs {
+		values[def.Name] = true
+	}
+	source := &fixturePolicy{enabled: true, clients: []string{"test-client"}, values: values}
+	p, err := newPolicy(source, defs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := newMCP(p, nil, "https://cloud.example.test", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler := runtime.handler()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, nil)
+	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint: "https://mcp.example.test/mcp", DisableStandaloneSSE: true,
+		HTTPClient: &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			return w.Result(), nil
+		})},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	// Paginate the actual MCP tools/list response, rather than counting only
+	// policy entries or constructing a synthetic discovery result.
+	seen := map[string]bool{}
+	for item, err := range session.Tools(t.Context(), nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen[item.Name] {
+			t.Fatalf("duplicate tool: %s", item.Name)
+		}
+		seen[item.Name] = true
+	}
+	if len(seen) != len(defs) {
+		t.Fatalf("listed %d of %d tools", len(seen), len(defs))
+	}
+	if got := session.InitializeResult().ServerInfo.Version; got != appinfo.Version() {
+		t.Fatalf("MCP advertises %s, built version is %s", got, appinfo.Version())
+	}
+	for _, def := range defs {
+		if !seen[def.Name] {
+			t.Fatalf("not discoverable even with administrator grant: %s", def.Name)
+		}
+		if err := p.require(t.Context(), def.Name, "test-client"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.require(t.Context(), "unknown_tool", "test-client"); err == nil {
+		t.Fatal("unknown tool authorized")
 	}
 }

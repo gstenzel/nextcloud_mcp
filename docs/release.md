@@ -23,7 +23,7 @@ Follow [managed-installation.md](managed-installation.md) on an isolated Nextclo
 
 Record the Git commit, image digest, Nextcloud/AppAPI/HaRP/OIDC versions, architecture and public MCP URL. Verify initial installation, settings registration before OIDC is ready, provider recovery, real OAuth/MCP, client/tool restrictions, restart, disable/re-enable, a version update and removal on the test instance. Test Docker/FRP and Kubernetes/direct paths separately before claiming both as accepted. The existing manually registered Argo deployment is useful evidence of operation but does not replace these checks.
 
-The current manifest declares Nextcloud 35 only. AppAPI and **OpenID Connect Provider (`oidc`, H2CK/oidc)** are functional prerequisites; the current App Store dependency schema does not automatically install other Nextcloud apps. Mail and Collectives are optional prerequisites for their respective tools. [API coverage](api-coverage.md) records source-verified selectable writes and app-version limits. Packaging must preserve those adapter decisions and must not broaden version support or remove any remaining contract-verification gate.
+The current manifest declares Nextcloud 35 only. AppAPI and **OpenID Connect Provider (`oidc`, H2CK/oidc)** are functional prerequisites; the current App Store dependency schema does not automatically install other Nextcloud apps. Mail and Collectives are optional prerequisites for their respective tools. [API coverage](api-coverage.md) records source-verified selectable writes and app-version limits. Packaging must preserve the documented adapter contracts and must not broaden version support. Verification status is documented, not an additional authorization gate.
 
 ## 2. Register the app once
 

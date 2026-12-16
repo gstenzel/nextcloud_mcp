@@ -52,7 +52,7 @@ func newPolicy(source policySource, defs []tool.Definition) (*policy, error) {
 		if _, exists := available[def.Name]; exists || def.Name == "" {
 			return nil, fmt.Errorf("invalid or duplicate tool %q", def.Name)
 		}
-		available[def.Name] = !def.NeedsWriteVerification
+		available[def.Name] = true
 	}
 	if source == nil {
 		return nil, errors.New("nextcloud policy source is required")
@@ -138,7 +138,7 @@ func (p *policy) report(ctx context.Context, status string, snapshot *policySnap
 	}
 	attrs := []any{"event", "policy_state", "status", status, "request_id", observability.RequestID(ctx)}
 	if snapshot != nil {
-		attrs = append(attrs, "enabled_tools", len(snapshot.enabled), "allowed_clients", len(snapshot.clients))
+		attrs = append(attrs, "enabled_tools", len(snapshot.enabled), "available_tools", len(p.defs), "allowed_clients", len(snapshot.clients))
 	}
 	p.log.Log(ctx, level, "Nextcloud authorization policy", attrs...)
 }

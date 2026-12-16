@@ -14,6 +14,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gstenzel/nextcloud_mcp/appinfo"
 	"github.com/gstenzel/nextcloud_mcp/internal/identity"
 	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
 	"github.com/gstenzel/nextcloud_mcp/internal/observability"
@@ -77,7 +78,7 @@ func (r *mcpRuntime) getServer(_ *http.Request) *mcp.Server {
 		r.policy.gate.Load().enabled && r.policy.now().Before(current.expires) {
 		return r.server
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: "nc-mcp", Title: "MCP Server", Version: "0.2.0"}, &mcp.ServerOptions{
+	server := mcp.NewServer(&mcp.Implementation{Name: "nc-mcp", Title: "MCP Server", Version: appinfo.Version()}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}, Prompts: &mcp.PromptCapabilities{}},
 	})
 	server.AddReceivingMiddleware(r.logMethods)

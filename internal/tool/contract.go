@@ -11,10 +11,10 @@ import (
 
 // Definition declares the public schema and the server-side policy metadata.
 type Definition struct {
-	Name, App, Description                                    string
-	ReadOnly, Destructive, Idempotent, NeedsWriteVerification bool
-	InputSchema, OutputSchema                                 *jsonschema.Schema
-	Handle                                                    func(context.Context, *nextcloud.Session, json.RawMessage) (any, error)
+	Name, App, Description            string
+	ReadOnly, Destructive, Idempotent bool
+	InputSchema, OutputSchema         *jsonschema.Schema
+	Handle                            func(context.Context, *nextcloud.Session, json.RawMessage) (any, error)
 }
 
 // New derives closed object schemas for the domain handler.

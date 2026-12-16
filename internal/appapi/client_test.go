@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gstenzel/nextcloud_mcp/appinfo"
 	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
 	"github.com/gstenzel/nextcloud_mcp/internal/tool"
 )
@@ -208,7 +209,7 @@ func TestAppAPIStateSettingsAndPolicyProtocol(t *testing.T) {
 	}
 	defs := []tool.Definition{
 		{Name: "files_list", App: "files", ReadOnly: true},
-		{Name: "files_unverified", App: "files", NeedsWriteVerification: true},
+		{Name: "files_write", App: "files"},
 	}
 	resource := "https://cloud.example/installation/exapps/nc_mcp/mcp"
 	if err := c.RegisterSettings(t.Context(), defs, resource); err != nil {
@@ -221,10 +222,14 @@ func TestAppAPIStateSettingsAndPolicyProtocol(t *testing.T) {
 	if form["title"] != "MCP Server" || !strings.Contains(form["description"].(string), resource) {
 		t.Fatal("settings form is missing setup guidance or canonical resource")
 	}
+	description := form["description"].(string)
+	if !strings.Contains(description, "version "+appinfo.Version()) || !strings.Contains(description, "2 tools available") {
+		t.Fatalf("missing build version or accurate catalog count: %s", description)
+	}
 	field := form["fields"].([]any)[0].(map[string]any)
 	defaults := field["default"].(map[string]any)
-	if len(defaults) != 1 || defaults["files_list"] != false || len(field["options"].([]any)) != 1 {
-		t.Fatal("new tools enabled or unverified tool offered")
+	if len(defaults) != 2 || defaults["files_list"] != false || defaults["files_write"] != false || len(field["options"].([]any)) != 2 {
+		t.Fatal("write tool omitted or new tools enabled by default")
 	}
 	clientField := form["fields"].([]any)[1].(map[string]any)
 	if clientField["id"] != ClientIDsKey || clientField["type"] != "text" || clientField["default"] != "" {

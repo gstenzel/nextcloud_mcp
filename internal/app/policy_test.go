@@ -45,7 +45,7 @@ func TestPolicyExpirationOutageRecoveryAndRestart(t *testing.T) {
 	t.Parallel()
 	f := &fixturePolicy{enabled: true, clients: []string{"test-client"}, values: map[string]bool{"read": true, "unknown": true, "write": true}}
 	write := fixtureTool("write")
-	write.NeedsWriteVerification = true
+	write.ReadOnly = false
 	defs := []tool.Definition{fixtureTool("read"), fixtureTool("new_tool"), write}
 	p, err := newPolicy(f, defs)
 	if err != nil {
@@ -57,10 +57,10 @@ func TestPolicyExpirationOutageRecoveryAndRestart(t *testing.T) {
 	if err := p.refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if !p.allowed(p.state.Load(), "read") {
+	if !p.allowed(p.state.Load(), "read") || !p.allowed(p.state.Load(), "write") {
 		t.Fatal("admin grant not loaded")
 	}
-	for _, n := range []string{"unknown", "write", "new_tool"} {
+	for _, n := range []string{"unknown", "new_tool"} {
 		if p.allowed(p.state.Load(), n) {
 			t.Fatalf("unavailable tool %q enabled", n)
 		}

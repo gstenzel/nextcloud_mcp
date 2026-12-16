@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/time/rate"
 
+	"github.com/gstenzel/nextcloud_mcp/appinfo"
 	"github.com/gstenzel/nextcloud_mcp/internal/appapi"
 	"github.com/gstenzel/nextcloud_mcp/internal/identity"
 	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
@@ -30,17 +31,18 @@ import (
 )
 
 type Service struct {
-	identity  *identity.Service
-	appapi    *appapi.Client
-	policy    *policy
-	runtime   *mcpRuntime
-	log       *slog.Logger
-	origin    string
-	resource  string
-	lifecycle sync.Mutex
-	beforeJWT *rate.Limiter
-	perUser   principalLimits
-	active    chan struct{}
+	identity       *identity.Service
+	appapi         *appapi.Client
+	policy         *policy
+	runtime        *mcpRuntime
+	log            *slog.Logger
+	origin         string
+	resource       string
+	lifecycle      sync.Mutex
+	settingsSynced bool // protected by lifecycle
+	beforeJWT      *rate.Limiter
+	perUser        principalLimits
+	active         chan struct{}
 }
 
 func New(_ context.Context, config Config, log *slog.Logger) (*Service, error) {
@@ -79,7 +81,8 @@ func New(_ context.Context, config Config, log *slog.Logger) (*Service, error) {
 	return service, nil
 }
 
-// There are no stores, background refreshers or credential sessions to close.
+// There are no stores or credential sessions to close. Startup settings sync
+// uses the caller-owned process context.
 func (s *Service) Close() error { return nil }
 
 func (s *Service) Handler() http.Handler {
@@ -139,10 +142,11 @@ func (s *Service) enabled(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var err error
 	if values[0] == "0" {
+		s.settingsSynced = false
 		err = s.appapi.UnregisterSettings(ctx)
 		err = errors.Join(err, s.registerSetupChecks(ctx, false))
 	} else {
-		err = s.appapi.RegisterSettings(ctx, s.policy.defs, s.resource)
+		err = s.registerSettings(ctx)
 		if err == nil {
 			err = s.registerSetupChecks(ctx, true)
 		}
@@ -158,6 +162,58 @@ func (s *Service) enabled(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.InfoContext(ctx, "ExApp lifecycle applied", "enabled", values[0] == "1", "request_id", observability.RequestID(ctx))
 	writeJSON(w, map[string]string{"error": ""})
+}
+
+// SyncSettings updates the persisted form after an image-only upgrade, where
+// AppAPI may not send another /enabled callback. Registering the same form ID
+// replaces its schema, not the administrator's stored AppConfig values.
+// It retries transient failures without blocking heartbeat, OIDC or MCP.
+func (s *Service) SyncSettings(ctx context.Context) {
+	for ctx.Err() == nil {
+		if err := s.syncSettingsOnce(ctx); err == nil {
+			return
+		} else if ctx.Err() == nil {
+			s.log.WarnContext(ctx, "Nextcloud settings sync failed; will retry",
+				"code", string(nextcloud.ErrorCode(err)))
+		}
+		timer := time.NewTimer(10 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *Service) syncSettingsOnce(ctx context.Context) error {
+	// Serialize with the authenticated enable/disable callbacks. A pending
+	// disable closes the lifecycle gate before acquiring this same lock.
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	if s.settingsSynced || !s.policy.gate.Load().enabled {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	enabled, err := s.appapi.State(ctx)
+	if err != nil || !enabled {
+		// A disabled or fresh installation is registered by /enabled.
+		return err
+	}
+	return s.registerSettings(ctx)
+}
+
+// Caller holds lifecycle. Never writes tool_status or oidc_client_ids.
+func (s *Service) registerSettings(ctx context.Context) error {
+	if err := s.appapi.RegisterSettings(ctx, s.policy.defs, s.resource); err != nil {
+		return err
+	}
+	s.settingsSynced = true
+	s.log.InfoContext(ctx, "Nextcloud settings form registered",
+		"event", "settings_registered", "version", appinfo.Version(),
+		"available_tools", len(s.policy.defs))
+	return nil
 }
 
 func (s *Service) registerSetupChecks(ctx context.Context, enabled bool) error {

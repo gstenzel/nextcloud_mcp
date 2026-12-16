@@ -33,7 +33,7 @@ Start from [config.example.env](config.example.env). The server reads exported e
 | `NEXTCLOUD_URL` | Nextcloud base URL, including any installation subdirectory. HTTPS is required except for loopback development. |
 | `APP_SECRET` | AppAPI shared secret. In manual mode use the same securely generated value in the process and AppAPI registration. |
 | `APP_ID` | `nc_mcp`; must match the registered ExApp. |
-| `APP_VERSION` | `0.2.0`; keep it aligned with the manifest and registration. |
+| `APP_VERSION` | Defaults to the version embedded from the manifest; keep it aligned with the AppAPI registration. The settings form and MCP handshake report the compiled build version, independent of this deployment value. |
 | `APP_HOST`, `APP_PORT` | Bind address and port for manual TCP operation; defaults `0.0.0.0` and `8080`. |
 | `NCMCP_RESOURCE_URL` | Optional exact public HTTPS MCP URL and token audience, ending in `/mcp` without a trailing slash. Empty defaults to normalized `NEXTCLOUD_URL` + `/exapps/<APP_ID>/mcp` for standard HaRP. Set an override for the PHP proxy or a dedicated endpoint. |
 | `NCMCP_OIDC_ISSUER` | Exact discovery `issuer`; defaults to the normalized Nextcloud base URL. |
@@ -99,7 +99,7 @@ Clients that support MCP prompts can select `inbox_review`, `reply_draft` or `pl
 This update moves OAuth client IDs from the deployment environment into Nextcloud. Plan a short reconnect window: an empty Nextcloud allowlist denies connections.
 
 1. Update the process/container while retaining the same ExApp ID and AppAPI shared secret.
-2. Open `/settings/admin/declarative_settings`. If the client-ID field is missing, disable and re-enable the ExApp once through Nextcloud, or run the commands below. The enable callback registers the current form schema. Disabling and re-enabling preserves the existing `tool_status` values; do not unregister the app as an upgrade step.
+2. Open `/settings/admin/declarative_settings`. An already enabled ExApp refreshes the settings form at process startup (including manual/container-only upgrades); the form shows the running build version and number of available tools. If the form still looks old, inspect the settings registration log, then disable and re-enable once through Nextcloud if necessary using the commands below. Both registration paths retain the existing `tool_status` and `oidc_client_ids` values; do not unregister the app as an upgrade step.
 3. Enter the allowed IDs in **MCP Server**. Use the same exact IDs as the OIDC clients. Verify the previously enabled tools remain selected.
 4. Remove the obsolete `NCMCP_OIDC_CLIENT_IDS` variable from the deployment. It no longer authorizes any client.
 5. Wait at least two seconds, reconnect the MCP client if needed and reload its tool list. Confirm a permitted read tool succeeds and a disabled tool is rejected.
@@ -111,7 +111,7 @@ occ app_api:app:disable nc_mcp
 occ app_api:app:enable nc_mcp
 ```
 
-No local token database needs to be migrated. Nextcloud remains the owner of the OAuth clients, grants and admin settings. This tool expansion retains the existing form and setting keys and does not rewrite saved choices. Refresh the form through the enable callback if new options are missing, then explicitly select any desired new operations. Refresh client schemas as well: old approval-boolean inputs are no longer part of write tools.
+No local token database needs to be migrated. Nextcloud remains the owner of the OAuth clients, grants and admin settings. This tool expansion retains the existing form and setting keys and does not rewrite saved choices. The full tool catalog is selectable by the administrator; missing/new grants remain off. Reload the admin page after startup registration and explicitly select any desired new operations. Refresh client schemas as well: old approval-boolean inputs are no longer part of write tools.
 
 ## Logs and health
 

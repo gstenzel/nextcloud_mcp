@@ -281,7 +281,7 @@ func TestCalDAVToolCatalog(t *testing.T) {
 		t.Fatalf("found %d definitions, want 23", len(defs))
 	}
 	for _, def := range defs {
-		if def.InputSchema == nil || def.OutputSchema == nil || def.NeedsWriteVerification {
+		if def.InputSchema == nil || def.OutputSchema == nil {
 			t.Fatalf("unexpected policy or schema for %s", def.Name)
 		}
 		if _, err := def.InputSchema.Resolve(nil); err != nil {

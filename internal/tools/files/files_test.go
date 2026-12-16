@@ -57,9 +57,6 @@ func TestDefinitions(t *testing.T) {
 			t.Fatalf("duplicate tool %s", definition.Name)
 		}
 		names[definition.Name] = true
-		if definition.NeedsWriteVerification {
-			t.Fatalf("invalid activation metadata for %s", definition.Name)
-		}
 		if _, err := definition.InputSchema.Resolve(nil); err != nil {
 			t.Fatalf("invalid input schema for %s: %v", definition.Name, err)
 		}

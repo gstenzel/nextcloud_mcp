@@ -570,9 +570,6 @@ func TestMailDefinitionsExposeIndividualEffects(t *testing.T) {
 		t.Fatalf("unexpected inventory: %d", len(defs))
 	}
 	for _, def := range defs {
-		if def.NeedsWriteVerification {
-			t.Fatalf("verified mail tool still disabled: %s", def.Name)
-		}
 		if def.InputSchema == nil || def.OutputSchema == nil {
 			t.Fatal("missing schema")
 		}

@@ -22,7 +22,7 @@ The generated, administrator-only Declarative Settings form is available at `/se
 
 Client permissions belong to Nextcloud administration rather than deployment environment variables. There is no `NCMCP_OIDC_CLIENT_IDS` fallback. Both keys are requested together and published as one validated in-process configuration; this is not a claim that AppAPI reads them in a database transaction. Invalid or unavailable data fails closed.
 
-The settings cache has a maximum two-second TTL per process, with no stale-while-revalidate. The policy is rechecked at MCP boundaries and before upstream operations; a refresh may add network latency. Verification-gated write tools remain unavailable regardless of stored settings. An operation already dispatched before a setting was changed cannot be recalled.
+The settings cache has a maximum two-second TTL per process, with no stale-while-revalidate. The policy is rechecked at MCP boundaries and before upstream operations; a refresh may add network latency. Every registered tool is selectable by the administrator; unknown or missing tool grants deny access, including for writes. An operation already dispatched before a setting was changed cannot be recalled.
 
 Changing the server's tool configuration does not refresh ChatGPT's cached tool list. Administrators must reload the app's tool list in ChatGPT after changes. Server-side restrictions apply even to clients using cached tool names.
 
