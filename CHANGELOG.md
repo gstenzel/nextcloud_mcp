@@ -29,12 +29,13 @@ Initial public source version of the standalone Go ExApp. GitHub Actions builds 
 
 - The public display name is **MCP Server**, following App Store naming rules. App ID `nc_mcp`, repository, image name and MIT license are unchanged.
 - OAuth client IDs are read from Nextcloud AppConfig key `oidc_client_ids`, using a comma-separated text setting. An empty value denies all clients.
-- `NCMCP_OIDC_CLIENT_IDS` no longer authorizes clients. Existing ExApp deployments must configure their IDs in Nextcloud after upgrading. The form is refreshed at startup or through the enable callback; existing `tool_status` selections are retained.
+- `NCMCP_OIDC_CLIENT_IDS` no longer authorizes clients. Existing ExApp deployments must configure their IDs in Nextcloud after upgrading. The forms are refreshed at startup or through the enable callback; the OAuth client allowlist is retained.
 - Documentation describes ChatGPT's required tool-list reload after changes and distinguishes automated and targeted live verification from fresh-installation acceptance.
 - The settings form keeps the corrected `tool_settings` ID so Nextcloud's form-ID handling does not silently discard saved choices.
 - Expired discovery snapshots are not reused when a slow request body outlives the policy cache.
 - Every registered tool, including mutation adapters, is selectable individually without an independent verification gate. Missing/new tool settings remain disabled. Existing Files-only Search grants keep their scope.
-- Enabled manual-install ExApps refresh the persisted settings form on process startup, without changing stored grants. The form reports the compiled manifest version and total selectable tool count; the MCP handshake also advertises the compiled version.
+- Enabled manual-install ExApps refresh the persisted settings forms on process startup. The General form reports the compiled manifest version and total selectable tool count; the MCP handshake also advertises the compiled version.
+- Separate native Nextcloud forms group permissions by domain, with one checkbox per tool and clear read/write/destructive labels. The previous combined grant map is no longer read; administrators upgrading from it must reselect their tools. OAuth client IDs and subsequent per-tool selections persist.
 - Removed model-supplied approval booleans from write schemas; actual client/user/tool policy remains enforced at discovery, execution and each upstream request.
 
 ### Limitations

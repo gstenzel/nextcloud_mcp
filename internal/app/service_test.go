@@ -74,12 +74,15 @@ func TestExAppAuthenticatedHTTPFlow(t *testing.T) {
 		case "/nc/ocs/v2.php/apps/app_api/ex-app/state":
 			ocs(w, 1)
 		case "/nc/ocs/v2.php/apps/app_api/api/v1/ex-app/config/get-values":
-			policy, _ := json.Marshal(map[string]bool{"probe": granted.Load()})
+			policy := "0"
+			if granted.Load() {
+				policy = "1"
+			}
 			clients := ""
 			if clientGranted.Load() {
 				clients = "test-client"
 			}
-			ocs(w, []map[string]string{{"configkey": "tool_status", "configvalue": string(policy)}, {"configkey": "oidc_client_ids", "configvalue": clients}})
+			ocs(w, []map[string]string{{"configkey": appapi.ToolConfigKey("probe"), "configvalue": policy}, {"configkey": "oidc_client_ids", "configvalue": clients}})
 		case "/nc/ocs/v2.php/apps/app_api/api/v1/ui/settings":
 			registrations.Add(1)
 			ocs(w, []any{})
@@ -265,7 +268,7 @@ func TestExAppAuthenticatedHTTPFlow(t *testing.T) {
 	if w := lifecycle("0"); w.Code != 200 {
 		t.Fatal("disable failed")
 	}
-	if registrations.Load() != 2 {
+	if registrations.Load() != 11 {
 		t.Fatalf("settings registration/removal: %d", registrations.Load())
 	}
 	if err := s.policy.require(t.Context(), "probe", "test-client"); err == nil {

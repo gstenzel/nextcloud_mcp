@@ -61,7 +61,7 @@ user-facing confirmation/consent policies. No prompt, output text or boolean
 argument bypasses server policy.
 
 Tools remain disabled by default; missing/new keys deny access. Existing tool
-names and the settings form/key identities are retained. Every registered tool is selectable; there is no independent verification gate
+names and the OAuth client key are retained. Native settings forms group tools by domain; one AppConfig key per operation replaces the old combined list. Upgraders from that list must reselect permissions. Every registered tool is selectable; there is no independent verification gate
 that can override an administrator grant. The routes documented in
 [api-coverage.md](api-coverage.md) have source and fixture review; this is not a
 claim that live writes were performed.

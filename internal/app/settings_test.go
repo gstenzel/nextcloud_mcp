@@ -15,22 +15,33 @@ import (
 	"github.com/gstenzel/nextcloud_mcp/internal/identity"
 )
 
-// Simulate an existing, enabled manual-install ExApp whose old UI registration
-// and previous grants survived the deployment. The startup path must replace
-// only the form schema and must offer every tool, without an enable callback
-// or a configured OIDC provider.
-func TestStartupSettingsSyncPreservesGrantsAndPublishesFullCatalog(t *testing.T) {
+// Existing manual-install deployment with a legacy tool_status value: the
+// general form replaces the old UI, each new switch starts off, and OAuth
+// client IDs stay intact. Subsequent startups preserve per-tool values.
+func TestStartupSettingsSyncPublishesSeparateForms(t *testing.T) {
 	t.Parallel()
 	var registrations atomic.Int32
-	var enabled atomic.Bool
-	var failing atomic.Bool
+	var enabled, granted, grantAll atomic.Bool
+	var failNext atomic.Bool
 	enabled.Store(true)
-	failing.Store(true)
+	failNext.Store(true)
 	defs := definitions()
 	const oldGrant = "files_list"
 	const clients = "existing-client"
-	const oldPolicy = `{"files_list":true}`
 	resource := "https://cloud.example/exapps/nc_mcp/mcp"
+	type form struct {
+		ID          string
+		Title       string
+		Description string
+		SectionType string `json:"section_type"`
+		SectionID   string `json:"section_id"`
+		Priority    int
+		Fields      []struct {
+			ID, Title, Type, Description string
+			Default                      json.RawMessage
+		}
+	}
+	forms := map[string]form{}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var data any = []any{}
 		switch r.Method + " " + r.URL.Path {
@@ -41,59 +52,56 @@ func TestStartupSettingsSyncPreservesGrantsAndPublishesFullCatalog(t *testing.T)
 			}
 		case "POST /ocs/v2.php/apps/app_api/api/v1/ui/settings":
 			registrations.Add(1)
-			if failing.Load() {
-				http.Error(w, "temporary unavailable", http.StatusServiceUnavailable)
-				return
-			}
 			var input struct {
-				Form struct {
-					ID          string
-					Description string
-					Fields      []struct {
-						ID      string
-						Default json.RawMessage
-						Options []struct{ Name, Value string }
-					}
-				} `json:"formScheme"`
+				Form form `json:"formScheme"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 				t.Error(err)
-				http.Error(w, "bad fixture request", http.StatusBadRequest)
+				http.Error(w, "bad request", 400)
 				return
 			}
-			form := input.Form
-			if form.ID != appapi.FormID || !strings.Contains(form.Description, appinfo.Version()) ||
-				!strings.Contains(form.Description, fmt.Sprintf("%d tools available", len(defs))) ||
-				len(form.Fields) != 2 || form.Fields[0].ID != appapi.PolicyKey || form.Fields[1].ID != appapi.ClientIDsKey {
-				t.Errorf("wrong registered schema: %v", form)
-				break
+			// Fail partway through the first batch. Retrying must safely
+			// replace already registered forms, not duplicate them.
+			if input.Form.ID == "permissions_files" && failNext.Swap(false) {
+				http.Error(w, "temporary unavailable", 503)
+				return
 			}
-			field := form.Fields[0]
-			var defaults map[string]bool
-			if err := json.Unmarshal(field.Default, &defaults); err != nil {
+			forms[input.Form.ID] = input.Form
+		case "POST /ocs/v2.php/apps/app_api/api/v1/ex-app/config/get-values":
+			var input struct {
+				Keys []string `json:"configKeys"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 				t.Error(err)
 			}
-			names := map[string]bool{}
-			for _, option := range field.Options {
-				if names[option.Value] {
-					t.Errorf("duplicate %s", option.Value)
-				}
-				names[option.Value] = true
+			stored := map[string]string{
+				"tool_status":       `{"files_list":true,"mail_send":true}`,
+				appapi.ClientIDsKey: clients,
 			}
-			if len(names) != len(defs) || len(defaults) != len(defs) {
-				t.Errorf("incomplete schema: %d options, %d defaults", len(names), len(defaults))
+			if granted.Load() {
+				stored[appapi.ToolConfigKey(oldGrant)] = "1"
 			}
-			for _, def := range defs {
-				value, ok := defaults[def.Name]
-				if !names[def.Name] || !ok || value {
-					t.Errorf("missing or default-on tool: %s", def.Name)
+			if grantAll.Load() {
+				for _, def := range defs {
+					stored[appapi.ToolConfigKey(def.Name)] = "1"
 				}
 			}
-		case "POST /ocs/v2.php/apps/app_api/api/v1/ex-app/config/get-values":
-			data = []map[string]string{{"configkey": appapi.PolicyKey, "configvalue": oldPolicy}, {"configkey": appapi.ClientIDsKey, "configvalue": clients}}
+			rows := []map[string]string{}
+			if len(input.Keys) != len(defs)+1 {
+				t.Errorf("wrong number of keys: %d", len(input.Keys))
+			}
+			for _, key := range input.Keys {
+				if key == "tool_status" {
+					t.Error("legacy policy requested")
+				}
+				if value, ok := stored[key]; ok {
+					rows = append(rows, map[string]string{"configkey": key, "configvalue": value})
+				}
+			}
+			data = rows
 		default:
 			t.Errorf("startup sync must not change config or require OIDC, got %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusBadRequest)
+			w.WriteHeader(400)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ocs": map[string]any{"meta": map[string]any{"statuscode": 200, "status": "ok"}, "data": data}})
@@ -101,38 +109,88 @@ func TestStartupSettingsSyncPreservesGrantsAndPublishesFullCatalog(t *testing.T)
 	defer backend.Close()
 	config := Config{AppAPI: appapi.Config{BaseURL: backend.URL, AppID: "nc_mcp", AppVersion: "0.1.0", AppSecret: "fixture-secret-which-is-at-least-thirty-two-characters"},
 		Identity: identity.Config{Issuer: backend.URL, Audience: resource, MetadataURL: strings.TrimSuffix(resource, "/mcp") + "/oauth-protected-resource"}, ResourceURL: resource}
-	s, err := New(t.Context(), config, slog.New(slog.DiscardHandler))
-	if err != nil {
-		t.Fatal(err)
+	newService := func() *Service {
+		t.Helper()
+		s, err := New(t.Context(), config, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
 	}
+	s := newService()
 	if err := s.syncSettingsOnce(t.Context()); err == nil || s.settingsSynced {
-		t.Fatal("failed registration incorrectly marked synced")
+		t.Fatal("partial registration marked synced")
 	}
-	failing.Store(false)
 	s.SyncSettings(t.Context())
+	attempts := registrations.Load()
 	s.SyncSettings(t.Context())
-	if registrations.Load() != 2 || !s.settingsSynced {
-		t.Fatal("registration did not recover or was repeated")
+	if !s.settingsSynced || registrations.Load() != attempts || len(forms) != 9 {
+		t.Fatal("registration did not recover or was duplicated")
 	}
-	if err := s.policy.require(t.Context(), oldGrant, clients); err != nil {
-		t.Fatal(err)
+	names := map[string]bool{}
+	catalog := map[string]int{"permissions_mail": 27, "permissions_files": 14, "permissions_sharing": 7,
+		"permissions_calendar": 11, "permissions_tasks": 12, "permissions_collectives": 12, "permissions_search": 4, "permissions_system": 1}
+	general := forms[appapi.FormID]
+	if !strings.Contains(general.Description, appinfo.Version()) ||
+		!strings.Contains(general.Description, fmt.Sprintf("%d tools available", len(defs))) ||
+		len(general.Fields) != 1 || general.Fields[0].ID != appapi.ClientIDsKey {
+		t.Fatal("general form is missing version/count/OAuth or contains legacy field")
 	}
-	snapshot := s.policy.state.Load()
-	if len(snapshot.enabled) != 1 || !snapshot.enabled[oldGrant] {
-		t.Fatal("old permission not preserved")
-	}
-	for _, def := range defs {
-		if def.Name != oldGrant && s.policy.allowed(snapshot, def.Name) {
-			t.Fatalf("new tool enabled without admin consent: %s", def.Name)
+	for id, n := range catalog {
+		f := forms[id]
+		if f.SectionType != "admin" || f.SectionID != "declarative_settings" || f.Priority >= general.Priority || len(f.Fields) != n {
+			t.Fatalf("wrong group %s: %v", id, f)
+		}
+		for _, field := range f.Fields {
+			if field.Type != "checkbox" || string(field.Default) != "false" || names[field.ID] || len(field.ID) > 64 {
+				t.Fatalf("bad or duplicate checkbox: %v", field)
+			}
+			names[field.ID] = true
 		}
 	}
-	enabled.Store(false)
-	disabled, err := New(t.Context(), config, slog.New(slog.DiscardHandler))
-	if err != nil {
+	for _, def := range defs {
+		if !names[appapi.ToolConfigKey(def.Name)] {
+			t.Fatalf("missing %s", def.Name)
+		}
+	}
+	if len(names) != len(defs) {
+		t.Fatalf("wrong count: %d", len(names))
+	}
+	if err := s.policy.requireClient(t.Context(), clients); err != nil {
+		t.Fatal("client ID lost", err)
+	}
+	if len(s.policy.state.Load().enabled) != 0 {
+		t.Fatal("legacy grants must not enable new switches")
+	}
+
+	granted.Store(true)
+	restarted := newService()
+	restarted.SyncSettings(t.Context())
+	if err := restarted.policy.require(t.Context(), oldGrant, clients); err != nil {
+		t.Fatal("new tool grant did not survive restart", err)
+	}
+	if len(restarted.policy.state.Load().enabled) != 1 {
+		t.Fatal("unexpected grants")
+	}
+	grantAll.Store(true)
+	all := newService()
+	if err := all.policy.requireClient(t.Context(), clients); err != nil {
 		t.Fatal(err)
 	}
+	if got := len(all.policy.state.Load().enabled); got != len(defs) {
+		t.Fatalf("all individually enabled tools: got %d want %d", got, len(defs))
+	}
+	for _, def := range defs {
+		if err := all.policy.require(t.Context(), def.Name, clients); err != nil {
+			t.Fatalf("admin grant not respected: %s: %v", def.Name, err)
+		}
+	}
+	// A disabled installation must not register the forms at startup.
+	enabled.Store(false)
+	count := registrations.Load()
+	disabled := newService()
 	disabled.SyncSettings(t.Context())
-	if registrations.Load() != 2 || disabled.settingsSynced {
-		t.Fatal("registered settings for disabled app")
+	if registrations.Load() != count || disabled.settingsSynced {
+		t.Fatal("registered forms for disabled app")
 	}
 }

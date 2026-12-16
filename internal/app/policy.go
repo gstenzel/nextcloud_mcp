@@ -21,7 +21,7 @@ const policyTTL = 2 * time.Second
 
 type policySource interface {
 	State(context.Context) (bool, error)
-	AccessPolicy(context.Context) (appapi.Policy, error)
+	AccessPolicy(context.Context, []tool.Definition) (appapi.Policy, error)
 }
 
 type policySnapshot struct {
@@ -92,7 +92,7 @@ func (p *policy) refresh(ctx context.Context) error {
 		p.report(ctx, "disabled", nil)
 		return nextcloud.Forbidden
 	}
-	values, err := p.source.AccessPolicy(ctx)
+	values, err := p.source.AccessPolicy(ctx, p.defs)
 	if err != nil {
 		p.report(ctx, "policy_unavailable", nil)
 		return nextcloud.Unavailable

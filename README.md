@@ -53,12 +53,12 @@ Preserve the installation's URL prefix throughout OAuth configuration. Issuer, d
 
 ## Administration in Nextcloud
 
-Open **Settings → Administration → Declarative Settings → MCP Server**, at **`/settings/admin/declarative_settings`**. For an installation under a subdirectory, include that prefix. Installations without rewritten URLs may use `/index.php/settings/admin/declarative_settings`. The form appears when the ExApp is registered and enabled, even if OIDC setup is incomplete. Its description shows the canonical MCP URL and setup guidance. On supported AppAPI versions, the Nextcloud administration Overview also reports the app's setup checks; those callbacks are authenticated and do not expose a new public endpoint.
+Open **Settings → Administration → Declarative Settings → MCP Server**, at **`/settings/admin/declarative_settings`**. For an installation under a subdirectory, include that prefix. Installations without rewritten URLs may use `/index.php/settings/admin/declarative_settings`. The native forms appear when the ExApp is registered and enabled, even if OIDC setup is incomplete. **MCP Server – General** shows the running build version, available-tool count, canonical MCP URL and setup guidance. Separate Mail, Files, Sharing, Calendar, Tasks, Collectives, Search and System forms present individual switches, with read-only operations first and write/destructive operations labeled. Each switch shows its exact tool name and effect in the hint. On supported AppAPI versions, the Nextcloud administration Overview also reports the app's setup checks; those callbacks are authenticated and do not expose a new public endpoint.
 
 | Setting | Meaning |
 |---|---|
 | Allowed OAuth client IDs (`oidc_client_ids`) | Comma-separated, exact client IDs registered in Nextcloud's OIDC provider. Enter IDs, not client secrets. An empty value denies every client. |
-| Enabled MCP tools (`tool_status`) | Individual tool switches. All tools start disabled; missing or newly introduced tools remain disabled. |
+| Individual tool switches (`tool_<tool_name>`) | One native checkbox per registered operation. All tools start disabled; missing or newly introduced tools remain disabled. |
 
 Settings are stored in Nextcloud AppConfig. Each process caches them for up to two seconds and rechecks them before requests and upstream operations; applying changes also depends on the next settings fetch completing. No Go process restart is needed. If settings cannot be fetched after that lifetime, or the stored value is malformed, the server denies access rather than using an expired configuration. The client allowlist is administrator-managed; there is no environment-variable fallback.
 
@@ -96,11 +96,11 @@ Clients that support MCP prompts can select `inbox_review`, `reply_draft` or `pl
 
 ## Upgrading an existing ExApp deployment
 
-This update moves OAuth client IDs from the deployment environment into Nextcloud. Plan a short reconnect window: an empty Nextcloud allowlist denies connections.
+For installations upgrading from the former combined tool list (`tool_status`), plan a short reconnect window. **The grouped individual switches deliberately start disabled; reselect the desired tools manually.** The previous combined setting is ignored and left untouched for rollback; existing OAuth client IDs are retained. The new individual selections persist across subsequent upgrades/restarts.
 
 1. Update the process/container while retaining the same ExApp ID and AppAPI shared secret.
-2. Open `/settings/admin/declarative_settings`. An already enabled ExApp refreshes the settings form at process startup (including manual/container-only upgrades); the form shows the running build version and number of available tools. If the form still looks old, inspect the settings registration log, then disable and re-enable once through Nextcloud if necessary using the commands below. Both registration paths retain the existing `tool_status` and `oidc_client_ids` values; do not unregister the app as an upgrade step.
-3. Enter the allowed IDs in **MCP Server**. Use the same exact IDs as the OIDC clients. Verify the previously enabled tools remain selected.
+2. Open `/settings/admin/declarative_settings`. An already enabled ExApp refreshes the settings forms at process startup (including manual/container-only upgrades). If the forms still look old, inspect the settings registration log, then disable and re-enable once through Nextcloud if necessary using the commands below. Both registration paths retain the existing AppConfig values; do not unregister the app as an upgrade step.
+3. Check the allowed IDs in **MCP Server – General**. Use the same exact IDs as the OIDC clients. In the corresponding domain forms, explicitly enable the intended individual tools; the legacy combined grants are not migrated automatically. Subsequent grouped-layout upgrades keep those individual selections.
 4. Remove the obsolete `NCMCP_OIDC_CLIENT_IDS` variable from the deployment. It no longer authorizes any client.
 5. Wait at least two seconds, reconnect the MCP client if needed and reload its tool list. Confirm a permitted read tool succeeds and a disabled tool is rejected.
 
@@ -111,7 +111,7 @@ occ app_api:app:disable nc_mcp
 occ app_api:app:enable nc_mcp
 ```
 
-No local token database needs to be migrated. Nextcloud remains the owner of the OAuth clients, grants and admin settings. This tool expansion retains the existing form and setting keys and does not rewrite saved choices. The full tool catalog is selectable by the administrator; missing/new grants remain off. Reload the admin page after startup registration and explicitly select any desired new operations. Refresh client schemas as well: old approval-boolean inputs are no longer part of write tools.
+No local token database needs to be migrated. Nextcloud remains the owner of the OAuth clients, grants and admin settings. The general form keeps its stable ID and the existing OAuth client key, replacing the obsolete combined UI. Each individual permission is now stored under its own stable key; the application does not rewrite saved choices. The full tool catalog is selectable by the administrator; missing/new grants remain off. Reload the admin page after startup registration and explicitly select any desired new operations. Refresh client schemas as well: old approval-boolean inputs are no longer part of write tools.
 
 ## Logs and health
 

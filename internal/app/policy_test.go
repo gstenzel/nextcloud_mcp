@@ -33,7 +33,7 @@ func (f *fixturePolicy) State(context.Context) (bool, error) {
 	defer f.mu.Unlock()
 	return f.enabled, f.failure
 }
-func (f *fixturePolicy) AccessPolicy(context.Context) (appapi.Policy, error) {
+func (f *fixturePolicy) AccessPolicy(context.Context, []tool.Definition) (appapi.Policy, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
@@ -110,7 +110,7 @@ func TestPolicyExpirationOutageRecoveryAndRestart(t *testing.T) {
 type delayedPolicy struct{ started, release chan struct{} }
 
 func (d *delayedPolicy) State(context.Context) (bool, error) { return true, nil }
-func (d *delayedPolicy) AccessPolicy(ctx context.Context) (appapi.Policy, error) {
+func (d *delayedPolicy) AccessPolicy(ctx context.Context, _ []tool.Definition) (appapi.Policy, error) {
 	close(d.started)
 	select {
 	case <-d.release:

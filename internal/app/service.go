@@ -204,13 +204,13 @@ func (s *Service) syncSettingsOnce(ctx context.Context) error {
 	return s.registerSettings(ctx)
 }
 
-// Caller holds lifecycle. Never writes tool_status or oidc_client_ids.
+// Caller holds lifecycle. Never writes administrator grants or oidc_client_ids.
 func (s *Service) registerSettings(ctx context.Context) error {
 	if err := s.appapi.RegisterSettings(ctx, s.policy.defs, s.resource); err != nil {
 		return err
 	}
 	s.settingsSynced = true
-	s.log.InfoContext(ctx, "Nextcloud settings form registered",
+	s.log.InfoContext(ctx, "Nextcloud settings forms registered",
 		"event", "settings_registered", "version", appinfo.Version(),
 		"available_tools", len(s.policy.defs))
 	return nil
@@ -250,7 +250,7 @@ func (s *Service) setupChecks(w http.ResponseWriter, r *http.Request) {
 		return setupCheck{Status: "warning", Text: text,
 			LinkURL: "https://github.com/gstenzel/nextcloud_mcp/blob/main/exapp/README.md", LinkLabel: "Setup instructions"}
 	}
-	policy, err := s.appapi.AccessPolicy(ctx)
+	policy, err := s.appapi.AccessPolicy(ctx, s.policy.defs)
 	if err != nil {
 		checks["policy"] = warning("MCP Server cannot read its Nextcloud admin settings. Tool access remains denied when the current policy expires. Check AppAPI connectivity and configuration.")
 	} else {
