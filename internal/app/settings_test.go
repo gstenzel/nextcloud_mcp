@@ -57,13 +57,13 @@ func TestStartupSettingsSyncPublishesSeparateForms(t *testing.T) {
 			}
 			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 				t.Error(err)
-				http.Error(w, "bad request", 400)
+				http.Error(w, "bad request", http.StatusBadRequest)
 				return
 			}
 			// Fail partway through the first batch. Retrying must safely
 			// replace already registered forms, not duplicate them.
 			if input.Form.ID == "permissions_files" && failNext.Swap(false) {
-				http.Error(w, "temporary unavailable", 503)
+				http.Error(w, "temporary unavailable", http.StatusServiceUnavailable)
 				return
 			}
 			forms[input.Form.ID] = input.Form
@@ -101,7 +101,7 @@ func TestStartupSettingsSyncPublishesSeparateForms(t *testing.T) {
 			data = rows
 		default:
 			t.Errorf("startup sync must not change config or require OIDC, got %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(400)
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ocs": map[string]any{"meta": map[string]any{"statuscode": 200, "status": "ok"}, "data": data}})
