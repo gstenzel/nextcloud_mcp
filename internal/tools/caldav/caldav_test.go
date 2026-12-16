@@ -468,3 +468,84 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskListSeparatesLimitAndSkippedRows(t *testing.T) {
+	t.Parallel()
+	matching := taskWithUID("match", "RELATED-TO:parent\r\n")
+	matching = strings.Replace(matching, "SUMMARY:Task", "SUMMARY:TESTING- match", 1)
+	other := strings.Replace(taskFixture, "DUE:20261212T120000Z", "DUE:invalid", 1)
+	invalidMatch := strings.Replace(matching, "DUE:20261212T120000Z", "DUE:invalid", 1)
+	one, two := 1, 2
+	for _, tc := range []struct {
+		name      string
+		rows      []string
+		limit     *int
+		wantItems int
+		skipped   int
+		truncated bool
+	}{
+		{
+			name: "unrelated unsupported task is filtered before projection",
+			rows: []string{
+				objectFixture(calFixtureRoot+"work/other.ics", other),
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+			},
+			limit: &one, wantItems: 1,
+		},
+		{
+			name: "exact result limit and duplicate do not truncate",
+			rows: []string{
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+			},
+			limit: &one, wantItems: 1,
+		},
+		{
+			name: "additional matching task exceeds limit",
+			rows: []string{
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+				objectFixture(calFixtureRoot+"work/b.ics", strings.Replace(matching, "UID:match", "UID:second", 1)),
+			},
+			limit: &one, wantItems: 1, truncated: true,
+		},
+		{
+			name: "invalid matching and unparseable rows signal incomplete but not truncated",
+			rows: []string{
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+				objectFixture(calFixtureRoot+"work/b.ics", invalidMatch),
+				objectFixture(calFixtureRoot+"work/c.ics", "invalid calendar data"),
+			},
+			limit: &two, wantItems: 1, skipped: 2,
+		},
+		{
+			name: "result limit and skipped rows are independent",
+			rows: []string{
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+				objectFixture(calFixtureRoot+"work/b.ics", strings.Replace(matching, "UID:match", "UID:second", 1)),
+				objectFixture(calFixtureRoot+"work/c.ics", "invalid calendar data"),
+			},
+			limit: &one, wantItems: 1, skipped: 1, truncated: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
+				switch req.Method {
+				case "PROPFIND":
+					return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VTODO"/>`)), nil
+				case "REPORT":
+					return multistatusFixture(tc.rows...), nil
+				default:
+					t.Fatalf("unexpected request: %s", req.Method)
+					return nextcloud.Response{}, nextcloud.InvalidArgument
+				}
+			})
+			out, err := taskList(t.Context(), s, TaskList{
+				CalendarID: "work", Query: "testing-", ParentUID: "parent", Limit: tc.limit,
+			})
+			if err != nil || len(out.Items) != tc.wantItems || out.Truncated != tc.truncated ||
+				out.SkippedRows != tc.skipped || out.Incomplete != (tc.truncated || tc.skipped > 0) {
+				t.Fatalf("task list = %+v, %v", out, err)
+			}
+		})
+	}
+}

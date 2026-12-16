@@ -102,8 +102,17 @@ type TaskUpdate struct {
 	Patch        TaskPatch `json:"patch"`
 }
 
-func taskList(ctx context.Context, s *nextcloud.Session, in TaskList) (List[Task], error) {
-	out := List[Task]{Items: []Task{}}
+// TaskListResult separates exceeding the requested result limit from rows
+// that could not be evaluated or represented. Neither case proves completeness.
+type TaskListResult struct {
+	Items       []Task `json:"items"`
+	Truncated   bool   `json:"truncated" jsonschema:"True only if more matching tasks were found than the result limit."`
+	Incomplete  bool   `json:"incomplete" jsonschema:"True if the result limit was exceeded or report rows could not be evaluated or returned."`
+	SkippedRows int    `json:"skipped_rows" jsonschema:"Number of report rows that could not be evaluated or represented; may include potential matches."`
+}
+
+func taskList(ctx context.Context, s *nextcloud.Session, in TaskList) (TaskListResult, error) {
+	out := TaskListResult{Items: []Task{}}
 	limit, err := limitOrDefault(in.Limit)
 	if err != nil {
 		return out, err
@@ -131,7 +140,7 @@ func taskList(ctx context.Context, s *nextcloud.Session, in TaskList) (List[Task
 	for _, row := range rows {
 		ref, tag, body, ok := rowObject(s, in.CalendarID, row)
 		if !ok {
-			out.Truncated = true
+			out.SkippedRows++
 			continue
 		}
 		if seen[ref.ResourceID] {
@@ -139,27 +148,39 @@ func taskList(ctx context.Context, s *nextcloud.Session, in TaskList) (List[Task
 		}
 		o, err := parseObject(body, taskKind)
 		if err != nil {
-			out.Truncated = true
+			out.SkippedRows++
+			continue
+		}
+		// Filter on fields available in the parsed component before projecting
+		// dates and bounded output fields. An unrelated task with an unsupported
+		// date, for example, cannot make a title/parent-filtered result incomplete.
+		c := o.main
+		candidate := Task{
+			Title: c.text("SUMMARY"), Description: c.text("DESCRIPTION"),
+			RelatedTo: taskParent(c), Tags: taskTags(c), Status: taskStatus(c),
+		}
+		if in.ParentUID != "" && candidate.RelatedTo != in.ParentUID || !matchesTaskText(candidate, in.Query, in.Tags) {
+			continue
+		}
+		if validTaskStatus(candidate.Status) && !taskMatches(candidate, calendarTime{}, in.Status) {
 			continue
 		}
 		item, err := toTask(ref, tag, o)
 		if err != nil {
-			out.Truncated = true
+			out.SkippedRows++
 			continue
 		}
+		seen[ref.ResourceID] = true
 		if !taskMatches(item, cutoff, in.Status) {
-			continue
-		}
-		if in.ParentUID != "" && item.RelatedTo != in.ParentUID || !matchesTaskText(item, in.Query, in.Tags) {
 			continue
 		}
 		if len(out.Items) == limit {
 			out.Truncated = true
-			break
+			continue
 		}
-		seen[ref.ResourceID] = true
 		out.Items = append(out.Items, item)
 	}
+	out.Incomplete = out.Truncated || out.SkippedRows > 0
 	return out, nil
 }
 
@@ -295,16 +316,22 @@ func taskCreate(ctx context.Context, s *nextcloud.Session, in TaskCreate) (Task,
 		return Task{}, err
 	}
 	if in.Parent != nil {
-		if !validRef(*in.Parent) || in.Parent.CalendarID != in.CalendarID {
-			return Task{}, nextcloud.InvalidArgument
+		if !validRef(*in.Parent) {
+			return Task{}, nextcloud.WithMessage(nextcloud.InvalidArgument, "The parent must be a valid task resource reference.")
+		}
+		if in.Parent.CalendarID != in.CalendarID {
+			return Task{}, nextcloud.WithMessage(nextcloud.InvalidArgument, "The parent must belong to the same task list.")
 		}
 		parent, _, err := getObject(ctx, s, *in.Parent, taskKind, false)
 		if err != nil {
 			return Task{}, err
 		}
 		status := taskStatus(parent.main)
-		if !parent.mutable() || status != taskOpen && status != taskDoing {
-			return Task{}, nextcloud.Unsupported
+		if !parent.mutable() {
+			return Task{}, nextcloud.WithMessage(nextcloud.Unsupported, "The selected parent is recurring or contains unsupported scheduling or calendar data.")
+		}
+		if status != taskOpen && status != taskDoing {
+			return Task{}, nextcloud.WithMessage(nextcloud.Unsupported, "The selected parent must be an open task.")
 		}
 		setTaskParent(o.main, parent.main.text("UID"))
 	}
@@ -316,7 +343,7 @@ func taskCreate(ctx context.Context, s *nextcloud.Session, in TaskCreate) (Task,
 
 func validateTaskPatch(p TaskPatch) error {
 	if p == (TaskPatch{}) {
-		return nextcloud.InvalidArgument
+		return nextcloud.WithMessage(nextcloud.InvalidArgument, "The task patch must contain at least one field.")
 	}
 	if p.Title != nil {
 		if err := validateText(*p.Title, 1024, true); err != nil {
@@ -384,7 +411,7 @@ func applyTaskPatch(o calendarObject, p TaskPatch) error {
 		c.remove("DURATION")
 	}
 	if !validTaskTimes(start, due) {
-		return nextcloud.InvalidArgument
+		return nextcloud.WithMessage(nextcloud.InvalidArgument, "Start and due must both be dates or both be date-times, and due must be after start.")
 	}
 	updateText(c, "SUMMARY", p.Title)
 	if p.Description.Present {
@@ -444,13 +471,13 @@ func updateProgress(c *component, p TaskPatch) error {
 	n := p.PercentComplete.Value
 	if after == taskDone {
 		if p.PercentComplete.Present && (n == nil || *n != 100) {
-			return nextcloud.InvalidArgument
+			return nextcloud.WithMessage(nextcloud.InvalidArgument, "A completed task must have 100 percent progress.")
 		}
 		markComplete(c)
 		return nil
 	}
 	if n != nil && *n == 100 {
-		return nextcloud.InvalidArgument
+		return nextcloud.WithMessage(nextcloud.InvalidArgument, "Set status to COMPLETED when setting progress to 100 percent.")
 	}
 	c.setValue("STATUS", after)
 	c.remove("COMPLETED")

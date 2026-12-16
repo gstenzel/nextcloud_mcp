@@ -148,7 +148,7 @@ func (r *mcpRuntime) call(ctx context.Context, item compiledTool, raw json.RawMe
 	var arguments map[string]any
 	if err := jsonv2.Unmarshal(raw, &arguments); err != nil || arguments == nil || item.input.Validate(arguments) != nil {
 		code = nextcloud.InvalidArgument
-		return toolError(code)
+		return toolError(code, "Arguments do not match the tool's input schema; check required fields, types and allowed values.")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
@@ -179,7 +179,7 @@ func (r *mcpRuntime) call(ctx context.Context, item compiledTool, raw json.RawMe
 	out, err := def.Handle(ctx, session, raw)
 	if err != nil {
 		code = nextcloud.ErrorCode(err)
-		return toolError(code)
+		return toolError(code, nextcloud.ClientMessage(err))
 	}
 	data, err := json.Marshal(out)
 	if err != nil {
@@ -247,9 +247,37 @@ func (r *mcpRuntime) logMethods(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
-func toolError(code nextcloud.Error) *mcp.CallToolResult {
+func toolError(code nextcloud.Error, detail ...string) *mcp.CallToolResult {
+	// Preserve the stable code as the prefix. Only explicitly safe domain
+	// diagnostics or static fallback messages may reach the caller.
+	message := ""
+	if len(detail) > 0 {
+		message = detail[0]
+	}
+	if message == "" {
+		switch code {
+		case nextcloud.InvalidArgument:
+			message = "The supplied arguments are invalid for this operation. Check the tool schema and field constraints."
+		case nextcloud.NotFound:
+			message = "The requested resource was not found or is not accessible."
+		case nextcloud.Forbidden:
+			message = "This operation is not permitted for the current account or client."
+		case nextcloud.Conflict:
+			message = "The resource changed or conflicts with the requested operation. Read its current state before retrying."
+		case nextcloud.RateLimited:
+			message = "The request was rate limited. Try again later."
+		case nextcloud.ReconnectRequired:
+			message = "Reconnect the Nextcloud account before retrying."
+		case nextcloud.Unsupported:
+			message = "The resource or requested operation is not supported."
+		case nextcloud.SizeLimit:
+			message = "The request or result exceeds a supported size limit."
+		default:
+			message = "The operation could not be completed. Retry only after checking whether a write already took effect."
+		}
+	}
 	return &mcp.CallToolResult{
 		IsError: true,
-		Content: []mcp.Content{&mcp.TextContent{Text: code.Error()}},
+		Content: []mcp.Content{&mcp.TextContent{Text: code.Error() + ": " + message}},
 	}
 }

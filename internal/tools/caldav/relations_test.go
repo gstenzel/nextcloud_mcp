@@ -56,6 +56,9 @@ func TestTaskParentPreservesOtherRelationsAndRejectsCycles(t *testing.T) {
 				if !errors.Is(err, nextcloud.InvalidArgument) || put {
 					t.Fatalf("cycle accepted: %v", err)
 				}
+				if !strings.Contains(nextcloud.ClientMessage(err), "hierarchy cycle") {
+					t.Fatalf("missing cycle diagnostic: %v", err)
+				}
 			} else if err != nil || !put || out.RelatedTo != "parent" || out.ETag != `"v2"` {
 				t.Fatalf("parent update = %+v, %v", out, err)
 			}
@@ -92,9 +95,17 @@ func TestTaskParentDetachmentAndCrossListValidation(t *testing.T) {
 		t.Fatal("invalid parent reached server")
 		return nextcloud.Response{}, nil
 	})
-	for _, parent := range []EntityRef{{CalendarID: "other", ResourceID: "parent.ics"}, testRef} {
-		if _, err := taskSetParent(t.Context(), noRequests, TaskParentChange{Ref: testRef, ExpectedETag: `"v1"`, Parent: &parent}); !errors.Is(err, nextcloud.InvalidArgument) {
-			t.Fatalf("invalid parent accepted: %v", err)
+	for _, tc := range []struct {
+		parent EntityRef
+		want   string
+	}{
+		{parent: EntityRef{CalendarID: "other", ResourceID: "parent.ics"}, want: "same task list"},
+		{parent: testRef, want: "own parent"},
+		{parent: EntityRef{CalendarID: "work"}, want: "valid task resource reference"},
+	} {
+		_, err := taskSetParent(t.Context(), noRequests, TaskParentChange{Ref: testRef, ExpectedETag: `"v1"`, Parent: &tc.parent})
+		if !errors.Is(err, nextcloud.InvalidArgument) || !strings.Contains(nextcloud.ClientMessage(err), tc.want) {
+			t.Fatalf("invalid parent accepted or diagnostic missing: %v", err)
 		}
 	}
 }

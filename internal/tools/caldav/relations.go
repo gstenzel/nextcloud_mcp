@@ -112,8 +112,16 @@ func taskHierarchy(ctx context.Context, s *nextcloud.Session, id string) (map[st
 }
 
 func taskSetParent(ctx context.Context, s *nextcloud.Session, in TaskParentChange) (Task, error) {
-	if in.Parent != nil && (!validRef(*in.Parent) || in.Parent.CalendarID != in.Ref.CalendarID || *in.Parent == in.Ref) {
-		return Task{}, nextcloud.InvalidArgument
+	if in.Parent != nil {
+		if !validRef(*in.Parent) {
+			return Task{}, nextcloud.WithMessage(nextcloud.InvalidArgument, "The parent must be a valid task resource reference.")
+		}
+		if in.Parent.CalendarID != in.Ref.CalendarID {
+			return Task{}, nextcloud.WithMessage(nextcloud.InvalidArgument, "The parent must belong to the same task list.")
+		}
+		if *in.Parent == in.Ref {
+			return Task{}, nextcloud.WithMessage(nextcloud.InvalidArgument, "A task cannot be its own parent.")
+		}
 	}
 	o, err := checkedMutation(ctx, s, Change{Ref: in.Ref, ExpectedETag: in.ExpectedETag}, taskKind)
 	if err != nil {
@@ -132,25 +140,28 @@ func taskSetParent(ctx context.Context, s *nextcloud.Session, in TaskParentChang
 	if in.Parent != nil {
 		for uid, task := range graph {
 			if task.ref == *in.Parent {
-				if task.unsupported || task.status != taskOpen && task.status != taskDoing {
-					return Task{}, nextcloud.Unsupported
+				if task.unsupported {
+					return Task{}, nextcloud.WithMessage(nextcloud.Unsupported, "The selected parent is recurring or contains unsupported scheduling or calendar data.")
+				}
+				if task.status != taskOpen && task.status != taskDoing {
+					return Task{}, nextcloud.WithMessage(nextcloud.Unsupported, "The selected parent must be an open task.")
 				}
 				parentUID = uid
 				break
 			}
 		}
 		if parentUID == "" {
-			return Task{}, nextcloud.NotFound
+			return Task{}, nextcloud.WithMessage(nextcloud.NotFound, "The selected parent task was not found in the list snapshot.")
 		}
 		visited := map[string]bool{o.main.text("UID"): true}
 		for uid := parentUID; uid != ""; {
 			if visited[uid] {
-				return Task{}, nextcloud.InvalidArgument
+				return Task{}, nextcloud.WithMessage(nextcloud.InvalidArgument, "Setting this parent would create or encounter a task hierarchy cycle.")
 			}
 			visited[uid] = true
 			ancestor, exists := graph[uid]
 			if !exists {
-				return Task{}, nextcloud.Unsupported
+				return Task{}, nextcloud.WithMessage(nextcloud.Unsupported, "The parent hierarchy contains a missing ancestor; the assignment cannot be validated safely.")
 			}
 			uid = ancestor.parent
 		}

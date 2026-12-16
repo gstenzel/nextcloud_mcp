@@ -37,8 +37,11 @@ func fixtureTool(name string) tool.Definition {
 	return tool.New(
 		tool.Definition{Name: name, App: "Test", Description: "Read a fixture.", ReadOnly: true},
 		func(ctx context.Context, session *nextcloud.Session, in testInput) (testOutput, error) {
+			if in.ID == -2 {
+				return testOutput{}, errors.New("private upstream error")
+			}
 			if in.ID <= 0 {
-				return testOutput{}, nextcloud.InvalidArgument
+				return testOutput{}, nextcloud.WithMessage(nextcloud.InvalidArgument, "ID must be positive.")
 			}
 			_, err := session.Request(ctx, nextcloud.Request{})
 			return testOutput(in), err
@@ -96,6 +99,7 @@ func TestMCPPolicyAndTypedCalls(t *testing.T) {
 		{name: "unknown_field", arguments: map[string]any{"id": 42, "extra": true}},
 		{name: "missing_field", arguments: map[string]any{}},
 		{name: "semantic_validation", arguments: map[string]any{"id": -1}},
+		{name: "unknown_error", arguments: map[string]any{"id": -2}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			out, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -103,6 +107,23 @@ func TestMCPPolicyAndTypedCalls(t *testing.T) {
 			})
 			if err != nil || !out.IsError {
 				t.Fatalf("invalid call accepted: %v, %v", out, err)
+			}
+			if len(out.Content) != 1 {
+				t.Fatalf("unexpected error content: %v", out.Content)
+			}
+			content, ok := out.Content[0].(*mcp.TextContent)
+			if !ok {
+				t.Fatalf("expected text error content: %v", out.Content)
+			}
+			switch testCase.name {
+			case "semantic_validation":
+				if content.Text != "invalid_argument: ID must be positive." {
+					t.Fatalf("expected safe diagnostic, got %q", content.Text)
+				}
+			case "unknown_error":
+				if !strings.HasPrefix(content.Text, "upstream_unavailable: ") || strings.Contains(content.Text, "private upstream error") {
+					t.Fatalf("unsafe or missing error diagnostic: %q", content.Text)
+				}
 			}
 		})
 	}

@@ -113,3 +113,7 @@ boundary between fixture evidence and deployment acceptance.
 [annotations]: https://blog.modelcontextprotocol.io/posts/2026-03-16-tool-annotations/
 [claude-prompts]: https://code.claude.com/docs/en/mcp#use-mcp-prompts-as-commands
 [agents-prompts]: https://openai.github.io/openai-agents-python/mcp/#prompts
+
+### Client-safe tool errors
+
+Tool failures retain their stable error-code prefix in MCP text content (for example, `invalid_argument: A task cannot be its own parent.`). Domain handlers may attach fixed, developer-authored explanations via `nextcloud.WithMessage`; other failures receive a static explanation for their error code. Raw upstream errors, request values and identifiers are not exposed as diagnostics or included in logs.

@@ -30,7 +30,7 @@ func Definitions() []tool.Definition {
 		"Move one non-recurring event without attendees to a different writable calendar, conditional on its ETag. Preserves its UID and resource identifier; never overwrites a destination resource.", true, true)
 
 	taskLists := readDefinition("tasks_list_lists", "tasks", "List accessible calendars that support tasks.")
-	tasks := readDefinition("tasks_list", "tasks", "List tasks, optionally filtered by status, due date, title/description text, parent UID and tags. Recurring tasks are represented by their master.")
+	tasks := readDefinition("tasks_list", "tasks", "List tasks, optionally filtered by status, due date, title/description text, parent UID and tags. Recurring tasks are represented by their master. truncated means the matching result limit was exceeded; incomplete also covers skipped report rows. Check incomplete before treating results as complete.")
 	task := readDefinition("tasks_get", "tasks", "Read a task by calendar and resource identifiers.")
 	newTask := writeDefinition("tasks_create", "tasks", "Create one open non-recurring task with optional dates, priority, tags, location, URL and an open parent in the same list. Due dates do not create reminders.", false, false)
 	editTask := writeDefinition("tasks_update", "tasks", "Update one non-recurring task without scheduling data, conditional on its ETag. Omitted fields are preserved and null clears nullable fields; due dates do not create reminders.", true, true)
