@@ -89,8 +89,15 @@ func TestIntegrationRouteIsOptInAndAdminOnly(t *testing.T) {
 	admin.Store(true)
 	if w := request("GET", "test-admin", "", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Run integration tests") {
 		t.Fatal("admin route unavailable", w.Code)
+	} else if w.Header().Get("Referrer-Policy") != "same-origin" || !strings.Contains(w.Body.String(), `<meta name="referrer" content="same-origin">`) {
+		t.Fatal("integration page must preserve the same-origin form POST origin")
 	}
 	token := service.integration.token
+	for _, origin := range []string{"", "null"} {
+		if w := request("POST", "test-admin", origin, "token="+token); w.Code != http.StatusForbidden {
+			t.Fatal("missing or opaque Origin accepted", w.Code)
+		}
+	}
 	if w := request("POST", "test-admin", "https://other.example", "token="+token); w.Code != http.StatusForbidden {
 		t.Fatal("cross-origin POST accepted", w.Code)
 	}

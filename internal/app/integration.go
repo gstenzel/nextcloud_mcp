@@ -84,7 +84,7 @@ func integrationID() string {
 
 // Never expose live data, credentials, or raw upstream errors in reports.
 var integrationPage = template.Must(template.New("integration").Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>MCP integration tests</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="same-origin"><title>MCP integration tests</title>
 {{if .Running}}<meta http-equiv="refresh" content="5">{{end}}</head><body>
 <h1>MCP integration tests</h1>
 <p>Tests run as your Nextcloud administrator account, including disabled MCP tools.
@@ -167,6 +167,9 @@ func (s *Service) integrationTests(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// The global no-referrer policy causes browser form POSTs to carry Origin: null.
+	// Keep the exception scoped to the authorized test page; never relax CSRF checks.
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Content-Length", strconv.Itoa(body.Len()))
 	_, _ = w.Write(body.Bytes())

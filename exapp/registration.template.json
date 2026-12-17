@@ -18,6 +18,13 @@
       "access_level": 0,
       "headers_to_exclude": [],
       "bruteforce_protection": []
+    },
+    {
+      "url": "^/integration-tests\\.html$",
+      "verb": "GET,POST",
+      "access_level": 2,
+      "headers_to_exclude": [],
+      "bruteforce_protection": []
     }
   ]
 }
