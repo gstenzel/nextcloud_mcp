@@ -171,13 +171,13 @@ func taskSetParent(ctx context.Context, s *nextcloud.Session, in TaskParentChang
 	return saveTask(ctx, s, in.Ref, o, in.ExpectedETag)
 }
 
-func moveObject(ctx context.Context, s *nextcloud.Session, in Move, kind string) (calendarObject, string, error) {
+func moveObject(ctx context.Context, s *nextcloud.Session, in Move, kind string) (calendarObject, error) {
 	if !validSegment(in.DestinationCalendarID) || in.DestinationCalendarID == in.Ref.CalendarID {
-		return calendarObject{}, "", nextcloud.InvalidArgument
+		return calendarObject{}, nextcloud.InvalidArgument
 	}
 	o, err := checkedMutation(ctx, s, Change{Ref: in.Ref, ExpectedETag: in.ExpectedETag}, kind)
 	if err != nil {
-		return calendarObject{}, "", err
+		return calendarObject{}, err
 	}
 	// Validate the result before the move so that unsupported data cannot turn a
 	// successful mutation into an apparent failure that invites a retry.
@@ -187,60 +187,66 @@ func moveObject(ctx context.Context, s *nextcloud.Session, in Move, kind string)
 		_, err = toEvent(in.Ref, "", o)
 	}
 	if err != nil {
-		return calendarObject{}, "", err
+		return calendarObject{}, err
 	}
 	if kind == taskKind {
 		if err := requireOwnedCollection(ctx, s, in.Ref.CalendarID); err != nil {
-			return calendarObject{}, "", err
+			return calendarObject{}, err
 		}
 		if taskParent(o.main) != "" || hasChildRelation(o.calendar) {
-			return calendarObject{}, "", nextcloud.Unsupported
+			return calendarObject{}, nextcloud.Unsupported
 		}
 		graph, err := taskHierarchy(ctx, s, in.Ref.CalendarID)
 		if err != nil {
-			return calendarObject{}, "", err
+			return calendarObject{}, err
 		}
 		for _, task := range graph {
 			if task.parent == o.main.text("UID") {
-				return calendarObject{}, "", nextcloud.Unsupported
+				return calendarObject{}, nextcloud.Unsupported
 			}
 		}
 	}
 	if err := checkCollection(ctx, s, in.DestinationCalendarID, kind, true); err != nil {
-		return calendarObject{}, "", err
+		return calendarObject{}, err
 	}
 	parts := home(s, in.DestinationCalendarID, in.Ref.ResourceID)
 	for i, part := range parts {
 		parts[i] = url.PathEscape(part)
 	}
 	destination := strings.TrimSuffix(s.BaseURL, "/") + "/" + strings.Join(parts, "/")
-	resp, err := s.Request(ctx, nextcloud.Request{
+	_, err = s.Request(ctx, nextcloud.Request{
 		Method: "MOVE", Segments: home(s, in.Ref.CalendarID, in.Ref.ResourceID),
 		Header:   http.Header{"Destination": []string{destination}, "Overwrite": []string{"F"}, "If-Match": []string{in.ExpectedETag}},
 		MaxBytes: maxObject, Expected: []int{http.StatusCreated},
 	})
 	if err != nil {
-		return calendarObject{}, "", err
+		return calendarObject{}, err
 	}
-	tag := resp.Header.Get("ETag")
-	if !strongETag(tag) {
-		tag = ""
-	}
-	return o, tag, nil
+	return o, nil
 }
 
 func taskMove(ctx context.Context, s *nextcloud.Session, in Move) (Task, error) {
-	o, tag, err := moveObject(ctx, s, in, taskKind)
+	o, err := moveObject(ctx, s, in, taskKind)
 	if err != nil {
 		return Task{}, err
 	}
-	return toTask(EntityRef{CalendarID: in.DestinationCalendarID, ResourceID: in.Ref.ResourceID}, tag, o)
+	ref := EntityRef{CalendarID: in.DestinationCalendarID, ResourceID: in.Ref.ResourceID}
+	out, err := toTask(ref, "", o)
+	if err != nil {
+		return Task{}, err
+	}
+	return readAfterWrite(ctx, s, ref, o, out, toTask), nil
 }
 
 func eventMove(ctx context.Context, s *nextcloud.Session, in Move) (Event, error) {
-	o, tag, err := moveObject(ctx, s, in, eventKind)
+	o, err := moveObject(ctx, s, in, eventKind)
 	if err != nil {
 		return Event{}, err
 	}
-	return toEvent(EntityRef{CalendarID: in.DestinationCalendarID, ResourceID: in.Ref.ResourceID}, tag, o)
+	ref := EntityRef{CalendarID: in.DestinationCalendarID, ResourceID: in.Ref.ResourceID}
+	out, err := toEvent(ref, "", o)
+	if err != nil {
+		return Event{}, err
+	}
+	return readAfterWrite(ctx, s, ref, o, out, toEvent), nil
 }

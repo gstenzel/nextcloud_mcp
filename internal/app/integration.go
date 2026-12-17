@@ -323,12 +323,15 @@ func (s *integrationSuite) invoke(name string, args integrationArgs) (integratio
 	return out, ""
 }
 
-func (s *integrationSuite) call(name string, args integrationArgs) integrationArgs {
+func (s *integrationSuite) call(name string, args integrationArgs, stage ...string) integrationArgs {
 	out, code := s.invoke(name, args)
 	if code != "" {
 		detail := code
 		if s.lastDiagnostic != "" {
 			detail = s.lastDiagnostic
+		}
+		if len(stage) > 0 {
+			detail = stage[0] + ": " + detail
 		}
 		s.record(name, "FAIL", detail)
 		return nil

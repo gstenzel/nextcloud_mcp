@@ -396,8 +396,10 @@ func saveEvent(ctx context.Context, s *nextcloud.Session, ref EntityRef, obj cal
 	if err != nil {
 		return Event{}, err
 	}
-	out.ETag, err = putObject(ctx, s, ref, obj, expected)
-	return out, err
+	if err := putObject(ctx, s, ref, obj, expected); err != nil {
+		return Event{}, err
+	}
+	return readAfterWrite(ctx, s, ref, obj, out, toEvent), nil
 }
 
 func deleteObject(ctx context.Context, s *nextcloud.Session, in Change, kind string) (Deleted, error) {

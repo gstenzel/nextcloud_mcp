@@ -528,8 +528,10 @@ func saveTask(ctx context.Context, s *nextcloud.Session, ref EntityRef, obj cale
 	if err != nil {
 		return Task{}, err
 	}
-	out.ETag, err = putObject(ctx, s, ref, obj, expected)
-	return out, err
+	if err := putObject(ctx, s, ref, obj, expected); err != nil {
+		return Task{}, err
+	}
+	return readAfterWrite(ctx, s, ref, obj, out, toTask), nil
 }
 
 func matchesTaskText(item Task, query string, tags []string) bool {

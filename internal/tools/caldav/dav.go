@@ -315,10 +315,10 @@ func getObject(ctx context.Context, s *nextcloud.Session, ref EntityRef, kind st
 	return obj, tag, err
 }
 
-func putObject(ctx context.Context, s *nextcloud.Session, ref EntityRef, obj calendarObject, expected string) (string, error) {
+func putObject(ctx context.Context, s *nextcloud.Session, ref EntityRef, obj calendarObject, expected string) error {
 	body := obj.encode()
 	if len(body) > maxObject {
-		return "", nextcloud.SizeLimit
+		return nextcloud.SizeLimit
 	}
 	header := http.Header{"Content-Type": []string{"text/calendar; charset=utf-8"}}
 	if expected == "" {
@@ -330,19 +330,27 @@ func putObject(ctx context.Context, s *nextcloud.Session, ref EntityRef, obj cal
 	if expected == "" {
 		statuses = []int{http.StatusCreated}
 	}
-	resp, err := s.Request(ctx, nextcloud.Request{
+	_, err := s.Request(ctx, nextcloud.Request{
 		Method: http.MethodPut, Segments: home(s, ref.CalendarID, ref.ResourceID), Header: header,
 		Body: []byte(body), MaxBytes: maxObject, Expected: statuses,
 	})
+	return err
+}
+
+// A successful mutation must not be reported as failed just because its
+// read-back is unavailable. Use a fresh representation and its validator
+// together, never attach a new ETag to the pre-write snapshot. An empty ETag
+// in the fallback forces the caller to read before another conditional write.
+func readAfterWrite[T any](ctx context.Context, s *nextcloud.Session, ref EntityRef, obj calendarObject, fallback T, project func(EntityRef, string, calendarObject) (T, error)) T {
+	current, tag, err := getObject(ctx, s, ref, obj.main.kind, false)
+	if err != nil || !strongETag(tag) || current.main.text("UID") != obj.main.text("UID") {
+		return fallback
+	}
+	out, err := project(ref, tag, current)
 	if err != nil {
-		return "", err
+		return fallback
 	}
-	if tag := resp.Header.Get("ETag"); strongETag(tag) {
-		return tag, nil
-	}
-	// Some servers omit the validator after normalizing a successful PUT.
-	// Return an empty ETag and let a later GET observe the resulting resource.
-	return "", nil
+	return out
 }
 
 func strongETag(s string) bool {

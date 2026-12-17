@@ -170,9 +170,13 @@ func TestCalDAVTaskReportFilters(t *testing.T) {
 func TestCalDAVEventCreateEscapesContent(t *testing.T) {
 	t.Parallel()
 	title := strings.Repeat("ü", 41) + "\r\nATTENDEE:mailto:no@example.org; note"
+	var stored string
 	s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
 		if req.Method == "PROPFIND" {
 			return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VEVENT"/>`)), nil
+		}
+		if req.Method == http.MethodGet && stored != "" {
+			return fixtureResponse(stored, `"v1"`, http.StatusOK), nil
 		}
 		if req.Method != http.MethodPut || req.Header.Get("If-None-Match") != "*" ||
 			req.Header.Get("If-Match") != "" || !strings.HasSuffix(req.Segments[len(req.Segments)-1], ".ics") {
@@ -188,7 +192,8 @@ func TestCalDAVEventCreateEscapesContent(t *testing.T) {
 				t.Fatalf("unfolded physical line too long: %d bytes", len(line))
 			}
 		}
-		return fixtureResponse("", `"v1"`, http.StatusCreated), nil
+		stored = string(req.Body)
+		return fixtureResponse("", "", http.StatusCreated), nil
 	})
 	item, err := eventCreate(t.Context(), s, EventCreate{
 		CalendarID: "work", Title: title, Start: "2026-12-12T10:00:00+01:00",
@@ -202,12 +207,14 @@ func TestCalDAVEventCreateEscapesContent(t *testing.T) {
 
 func TestCalDAVTaskUpdatePreservesAndClears(t *testing.T) {
 	t.Parallel()
+	stored := taskFixture
+	tag := `"v1"`
 	s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
 		switch req.Method {
 		case "PROPFIND":
 			return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VTODO"/>`)), nil
 		case http.MethodGet:
-			return fixtureResponse(taskFixture, `"v1"`, http.StatusOK), nil
+			return fixtureResponse(stored, tag, http.StatusOK), nil
 		case http.MethodPut:
 			if req.Header.Get("If-Match") != `"v1"` || req.Header.Get("If-None-Match") != "" {
 				t.Fatalf("unexpected conditional headers: %+v", req.Header)
@@ -217,7 +224,8 @@ func TestCalDAVTaskUpdatePreservesAndClears(t *testing.T) {
 				obj.main.prop("PRIORITY").value != "3" {
 				t.Fatalf("task update did not preserve unspecified fields: %v", err)
 			}
-			return fixtureResponse("", `"v2"`, http.StatusNoContent), nil
+			stored, tag = strings.Replace(string(req.Body), "SUMMARY:Task", "SUMMARY:Normalized task", 1), `"observed-v2"`
+			return fixtureResponse("", `"stale-response"`, http.StatusNoContent), nil
 		}
 		return nextcloud.Response{}, nextcloud.InvalidArgument
 	})
@@ -229,8 +237,48 @@ func TestCalDAVTaskUpdatePreservesAndClears(t *testing.T) {
 	}
 	updated, err := taskUpdate(t.Context(), s, in)
 	if err != nil || updated.Status != "COMPLETED" || updated.CompletedAt == "" ||
-		updated.PercentComplete == nil || *updated.PercentComplete != 100 || updated.Description != "" {
+		updated.PercentComplete == nil || *updated.PercentComplete != 100 || updated.Description != "" || updated.Title != "Normalized task" || updated.ETag != `"observed-v2"` {
 		t.Fatalf("unexpected updated task: %+v, %v", updated, err)
+	}
+}
+
+func TestCalDAVReadBackFailureDoesNotRetrySuccessfulWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, body, tag string
+		err             error
+	}{
+		{name: "unavailable", err: nextcloud.Unavailable},
+		{name: "different UID", body: taskWithUID("other", ""), tag: `"new"`},
+		{name: "weak ETag", body: taskFixture, tag: `W/"new"`},
+		{name: "missing ETag", body: taskFixture},
+		{name: "malformed body", body: "not iCalendar", tag: `"new"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writes := 0
+			s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
+				switch req.Method {
+				case "PROPFIND":
+					return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VTODO"/>`)), nil
+				case http.MethodGet:
+					if writes == 0 {
+						return fixtureResponse(taskFixture, `"v1"`, http.StatusOK), nil
+					}
+					return fixtureResponse(tc.body, tc.tag, http.StatusOK), tc.err
+				case http.MethodPut:
+					writes++
+					if req.Header.Get("If-Match") != `"v1"` {
+						t.Fatal("missing write precondition")
+					}
+					return fixtureResponse("", `"unverified-response"`, http.StatusNoContent), nil
+				}
+				return nextcloud.Response{}, nextcloud.InvalidArgument
+			})
+			out, err := taskComplete(t.Context(), s, Change{Ref: testRef, ExpectedETag: `"v1"`})
+			if err != nil || writes != 1 || out.Status != "COMPLETED" || out.UID != "test-task" || out.ETag != "" {
+				t.Fatalf("successful write fallback = %+v, %v; writes = %d", out, err, writes)
+			}
+		})
 	}
 }
 
@@ -426,6 +474,8 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var methods []string
+			var stored string
+			var writtenPath []string
 			s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
 				methods = append(methods, req.Method)
 				switch req.Method {
@@ -433,6 +483,12 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 					return multistatusFixture(collectionFixture(calFixtureRoot+"work/",
 						fmt.Sprintf(`<c:comp name="%s"/>`, tc.kind))), nil
 				case http.MethodGet:
+					if stored != "" {
+						if !slices.Equal(req.Segments, writtenPath) {
+							t.Fatalf("read-back requested unexpected resource: %v", req.Segments)
+						}
+						return fixtureResponse(stored, `"v2"`, http.StatusOK), nil
+					}
 					if !slices.Equal(req.Segments, []string{"remote.php", "dav", "calendars", "alice", "work", "resource.ics"}) {
 						t.Fatalf("GET requested unexpected resource: %v", req.Segments)
 					}
@@ -450,6 +506,9 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 					if tc.check != nil {
 						tc.check(t, req)
 					}
+					if req.Method == http.MethodPut {
+						stored, writtenPath = string(req.Body), slices.Clone(req.Segments)
+					}
 					return fixtureResponse("", `"v2"`, status), nil
 				}
 				return nextcloud.Response{}, nextcloud.InvalidArgument
@@ -462,6 +521,9 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 				want = append(want, http.MethodGet)
 			}
 			want = append(want, tc.method)
+			if tc.method == http.MethodPut {
+				want = append(want, "PROPFIND", http.MethodGet)
+			}
 			if !slices.Equal(methods, want) {
 				t.Fatalf("methods = %v, want %v", methods, want)
 			}

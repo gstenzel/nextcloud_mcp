@@ -27,11 +27,15 @@ func TestTaskParentPreservesOtherRelationsAndRejectsCycles(t *testing.T) {
 				parentProps = "RELATED-TO;RELTYPE=PARENT:child\r\n"
 			}
 			put := false
+			var stored string
 			s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
 				switch req.Method {
 				case "PROPFIND":
 					return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VTODO"/>`)), nil
 				case http.MethodGet:
+					if stored != "" {
+						return fixtureResponse(stored, `"v2"`, http.StatusOK), nil
+					}
 					return fixtureResponse(child, `"v1"`, http.StatusOK), nil
 				case "REPORT":
 					return multistatusFixture(objectFixture(calFixtureRoot+"work/resource.ics", child), objectFixture(calFixtureRoot+"work/parent.ics", taskWithUID("parent", parentProps))), nil
@@ -47,6 +51,7 @@ func TestTaskParentPreservesOtherRelationsAndRejectsCycles(t *testing.T) {
 					if err != nil || taskParent(o.main) != "parent" || o.main.count("RELATED-TO") != 2 || !strings.Contains(string(req.Body), "RELATED-TO;RELTYPE=SIBLING:other") || !strings.Contains(string(req.Body), "X-KEEP:original") {
 						t.Fatalf("parent update altered other relationships/data: %s, %v", req.Body, err)
 					}
+					stored = string(req.Body)
 					return fixtureResponse("", `"v2"`, http.StatusNoContent), nil
 				}
 				return nextcloud.Response{}, nextcloud.InvalidArgument
@@ -69,11 +74,15 @@ func TestTaskParentPreservesOtherRelationsAndRejectsCycles(t *testing.T) {
 func TestTaskParentDetachmentAndCrossListValidation(t *testing.T) {
 	t.Parallel()
 	child := taskWithUID("child", "RELATED-TO;RELTYPE=SIBLING:sibling\r\nRELATED-TO;RELTYPE=PARENT:parent\r\n")
+	var stored string
 	s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
 		switch req.Method {
 		case "PROPFIND":
 			return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VTODO"/>`)), nil
 		case http.MethodGet:
+			if stored != "" {
+				return fixtureResponse(stored, `"v2"`, http.StatusOK), nil
+			}
 			return fixtureResponse(child, `"v1"`, http.StatusOK), nil
 		case "REPORT":
 			return multistatusFixture(objectFixture(calFixtureRoot+"work/resource.ics", child)), nil
@@ -82,6 +91,7 @@ func TestTaskParentDetachmentAndCrossListValidation(t *testing.T) {
 			if err != nil || taskParent(o.main) != "" || o.main.count("RELATED-TO") != 1 || o.main.prop("RELATED-TO").param("RELTYPE") != "SIBLING" {
 				t.Fatalf("detach removed unrelated relation: %s, %v", req.Body, err)
 			}
+			stored = string(req.Body)
 			return fixtureResponse("", `"v2"`, http.StatusNoContent), nil
 		default:
 			t.Fatalf("unexpected detachment request: %s", req.Method)
@@ -113,11 +123,15 @@ func TestTaskParentDetachmentAndCrossListValidation(t *testing.T) {
 func TestTaskCreationTagsAndParentRoundTrip(t *testing.T) {
 	t.Parallel()
 	parent := EntityRef{CalendarID: "work", ResourceID: "parent.ics"}
+	var stored, writtenResource string
 	s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
 		switch req.Method {
 		case "PROPFIND":
 			return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VTODO"/>`)), nil
 		case http.MethodGet:
+			if stored != "" && req.Segments[len(req.Segments)-1] == writtenResource {
+				return fixtureResponse(stored, `"v1"`, http.StatusOK), nil
+			}
 			if req.Segments[len(req.Segments)-1] != "parent.ics" {
 				t.Fatal("wrong parent resource")
 			}
@@ -130,6 +144,7 @@ func TestTaskCreationTagsAndParentRoundTrip(t *testing.T) {
 			if containsScheduling(o.calendar) {
 				t.Fatal("creation added scheduling data")
 			}
+			stored, writtenResource = string(req.Body), req.Segments[len(req.Segments)-1]
 			return fixtureResponse("", `"v1"`, http.StatusCreated), nil
 		}
 		return nextcloud.Response{}, nextcloud.InvalidArgument
@@ -182,6 +197,12 @@ func TestMoveUsesConditionalSameOriginDestination(t *testing.T) {
 					id := req.Segments[len(req.Segments)-1]
 					return multistatusFixture(collectionFixture(calFixtureRoot+strings.ReplaceAll(id, " ", "%20")+"/", `<c:comp name="`+kind+`"/>`)), nil
 				case http.MethodGet:
+					if moves > 0 {
+						if !slices.Equal(req.Segments, []string{"remote.php", "dav", "calendars", "alice", "Other list", "resource.ics"}) {
+							t.Fatal("read-back did not use move destination")
+						}
+						return fixtureResponse(fixture, `"v2"`, http.StatusOK), nil
+					}
 					return fixtureResponse(fixture, `"v1"`, http.StatusOK), nil
 				case "REPORT":
 					return multistatusFixture(objectFixture(calFixtureRoot+"work/resource.ics", fixture)), nil
@@ -190,7 +211,7 @@ func TestMoveUsesConditionalSameOriginDestination(t *testing.T) {
 					if req.Header.Get("Destination") != "https://cloud.example/cloud/remote.php/dav/calendars/alice/Other%20list/resource.ics" || req.Header.Get("Overwrite") != "F" || req.Header.Get("If-Match") != `"v1"` || !slices.Equal(req.Expected, []int{201}) {
 						t.Fatalf("unsafe MOVE: %+v", req)
 					}
-					return fixtureResponse("", `"v2"`, http.StatusCreated), nil
+					return fixtureResponse("", "", http.StatusCreated), nil
 				}
 				return nextcloud.Response{}, nextcloud.InvalidArgument
 			})

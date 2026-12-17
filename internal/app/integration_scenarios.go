@@ -156,7 +156,10 @@ func (s *integrationSuite) sharing(path string) {
 		s.check("shares_get", false, "Share identity mismatch.")
 		return
 	}
-	s.check("shares_create_link", get["permissions"] == float64(1) && strings.HasPrefix(field(get, "expiration"), expiry), "Share permissions or expiry mismatch.")
+	// Nextcloud may add PERMISSION_SHARE (16) to read-only public links
+	// when outgoing federation is enabled. Never accept write permission bits.
+	s.check("shares_create_link", get["permissions"] == float64(1) || get["permissions"] == float64(17), "Public link permissions must be READ, optionally SHARE.")
+	s.check("shares_create_link", strings.HasPrefix(field(get, "expiration"), expiry), "Public link expiry not persisted.")
 	update := s.call("shares_update", integrationArgs{"share_id": id, "label": s.id + "-updated"})
 	if update != nil {
 		verify := s.call("shares_get", integrationArgs{"share_id": id})
@@ -177,11 +180,25 @@ func entityChange(entity integrationArgs) integrationArgs {
 }
 func entityOK(entity integrationArgs, list, title string) bool {
 	return field(entity, "calendar_id") == list && field(entity, "title") == title &&
-		field(entity, "resource_id") != "" && field(entity, "uid") != "" && field(entity, "etag") != ""
+		field(entity, "resource_id") != "" && field(entity, "uid") != ""
 }
 func sameEntity(current, previous integrationArgs, list string) bool {
-	return field(current, "calendar_id") == list && field(current, "resource_id") == field(previous, "resource_id") &&
-		field(current, "uid") != "" && field(current, "uid") == field(previous, "uid") && field(current, "etag") != ""
+	return field(current, "calendar_id") == list && field(current, "resource_id") != "" && field(current, "resource_id") == field(previous, "resource_id") &&
+		field(current, "uid") != "" && field(current, "uid") == field(previous, "uid")
+}
+
+// readEntity distinguishes mutation success from verification and supplies the
+// observed ETag for the next conditional operation. A missing write-response
+// ETag is valid; a missing read-back validator is not.
+func (s *integrationSuite) readEntity(get, mutation, stage string, previous integrationArgs, list string) integrationArgs {
+	current := s.call(get, integrationArgs{"ref": entityRef(previous)}, stage)
+	tag := field(current, "etag")
+	if !sameEntity(current, previous, list) || len(tag) < 2 || len(tag) > 256 || tag[0] != '"' || tag[len(tag)-1] != '"' ||
+		strings.ContainsFunc(tag[1:len(tag)-1], func(r rune) bool { return r < 0x21 || r == 0x7f || r == '"' || r == '\\' }) {
+		s.check(mutation, false, stage+": read-back identity or strong ETag mismatch.")
+		return nil
+	}
+	return current
 }
 
 func (s *integrationSuite) tasks() {
@@ -208,29 +225,42 @@ func (s *integrationSuite) tasks() {
 		s.check("tasks_create", false, "Parent identity mismatch.")
 		return
 	}
+	parent = s.readEntity("tasks_get", "tasks_create", "create parent", parent, a)
+	if parent == nil {
+		return
+	}
 	child := s.call("tasks_create", integrationArgs{"calendar_id": a, "title": s.id + "-child", "parent": entityRef(parent)})
 	other := s.call("tasks_create", integrationArgs{"calendar_id": a, "title": s.id + "-other"})
 	if !entityOK(child, a, s.id+"-child") || !entityOK(other, a, s.id+"-other") || child["related_to"] != parent["uid"] {
 		s.check("tasks_create", false, "Child creation or hierarchy mismatch.")
 		return
 	}
+	child = s.readEntity("tasks_get", "tasks_create", "create child", child, a)
+	other = s.readEntity("tasks_get", "tasks_create", "create other", other, a)
+	if child == nil || other == nil {
+		return
+	}
+	s.check("tasks_create", child["related_to"] == parent["uid"], "Child relation not persisted.")
 	set := entityChange(other)
 	set["parent"] = entityRef(parent)
-	next := s.call("tasks_set_parent", set)
+	next := s.call("tasks_set_parent", set, "assign second child")
 	if !sameEntity(next, other, a) {
 		s.check("tasks_set_parent", false, "Child mutation identity mismatch.")
 		return
 	}
 	other = next
-	verify := s.call("tasks_get", integrationArgs{"ref": entityRef(other)})
-	s.check("tasks_set_parent", verify != nil && verify["related_to"] == parent["uid"], "Parent relation not stored.")
+	other = s.readEntity("tasks_get", "tasks_set_parent", "assign second child", other, a)
+	if other == nil {
+		return
+	}
+	s.check("tasks_set_parent", other["related_to"] == parent["uid"], "Parent relation not stored.")
 	children := s.call("tasks_list", integrationArgs{"calendar_id": a, "parent_uid": parent["uid"], "limit": 10})
 	s.check("tasks_list", len(items(children)) == 2 && children["truncated"] == false && children["incomplete"] == false, "Expected two child tasks without truncation/incompleteness.")
 	cycle := entityChange(parent)
 	cycle["parent"] = entityRef(child)
 	_, code := s.invoke("tasks_set_parent", cycle)
 	s.check("tasks_set_parent", code == "invalid_argument" || code == "conflict", "Cyclic hierarchy not rejected with a domain error.")
-	parentRead := s.call("tasks_get", integrationArgs{"ref": entityRef(parent)})
+	parentRead := s.readEntity("tasks_get", "tasks_set_parent", "reject cycle", parent, a)
 	if !sameEntity(parentRead, parent, a) || field(parentRead, "related_to") != "" {
 		s.check("tasks_set_parent", false, "Rejected cycle changed parent.")
 		return
@@ -244,47 +274,63 @@ func (s *integrationSuite) tasks() {
 	patch := integrationArgs{"title": s.id + "-edited", "description": "synthetic description", "priority": 2, "due": due, "tags": []string{"e2e", s.id}, "percent_complete": 40}
 	edit := entityChange(child)
 	edit["patch"] = patch
-	next = s.call("tasks_update", edit)
+	next = s.call("tasks_update", edit, "edit task fields")
 	if !sameEntity(next, child, a) {
 		s.check("tasks_update", false, "Updated task identity mismatch.")
 		return
 	}
 	child = next
-	verify = s.call("tasks_get", integrationArgs{"ref": entityRef(child)})
+	verify := s.readEntity("tasks_get", "tasks_update", "edit task fields", child, a)
+	if verify == nil {
+		return
+	}
+	child = verify
 	tags, _ := verify["tags"].([]any)
 	hasTag := false
 	for _, tag := range tags {
 		hasTag = hasTag || tag == s.id
 	}
 	s.check("tasks_update", verify != nil && field(verify, "title") == s.id+"-edited" && field(verify, "description") == "synthetic description" && verify["priority"] == float64(2) && field(verify, "due") == due && verify["percent_complete"] == float64(40) && len(tags) == 2 && hasTag && verify["related_to"] == parent["uid"], "Task fields or parent not persisted.")
-	next = s.call("tasks_complete", entityChange(child))
+	next = s.call("tasks_complete", entityChange(child), "complete child")
 	if !sameEntity(next, child, a) {
 		s.check("tasks_complete", false, "Completed task identity mismatch.")
 		return
 	}
 	child = next
-	verify = s.call("tasks_get", integrationArgs{"ref": entityRef(child)})
+	verify = s.readEntity("tasks_get", "tasks_complete", "complete child", child, a)
+	if verify == nil {
+		return
+	}
+	child = verify
 	s.check("tasks_complete", field(verify, "status") == "COMPLETED" && verify["percent_complete"] == float64(100), "Completion not persisted.")
 	reopen := entityChange(child)
 	reopen["patch"] = integrationArgs{"status": "NEEDS-ACTION", "percent_complete": 0}
-	next = s.call("tasks_update", reopen)
+	next = s.call("tasks_update", reopen, "reopen completed task")
 	if !sameEntity(next, child, a) {
 		s.check("tasks_update", false, "Reopened task identity mismatch.")
 		return
 	}
 	child = next
-	verify = s.call("tasks_get", integrationArgs{"ref": entityRef(child)})
-	s.check("tasks_update", field(verify, "status") == "NEEDS-ACTION" && field(verify, "completed_at") == "", "Reopening not persisted.")
+	verify = s.readEntity("tasks_get", "tasks_update", "reopen completed task", child, a)
+	if verify == nil {
+		return
+	}
+	child = verify
+	s.check("tasks_update", field(verify, "status") == "NEEDS-ACTION" && field(verify, "completed_at") == "" && verify["percent_complete"] == float64(0), "Reopening not persisted.")
 	for _, target := range []any{nil, entityRef(parent), nil} {
 		change := entityChange(other)
 		change["parent"] = target
-		next = s.call("tasks_set_parent", change)
+		next = s.call("tasks_set_parent", change, "remove or restore parent")
 		if !sameEntity(next, other, a) {
 			s.check("tasks_set_parent", false, "Parent change identity mismatch.")
 			return
 		}
 		other = next
-		verify = s.call("tasks_get", integrationArgs{"ref": entityRef(other)})
+		verify = s.readEntity("tasks_get", "tasks_set_parent", "remove or restore parent", other, a)
+		if verify == nil {
+			return
+		}
+		other = verify
 		want := ""
 		if target != nil {
 			want = field(parent, "uid")
@@ -299,8 +345,13 @@ func (s *integrationSuite) tasks() {
 		return
 	}
 	other = next
-	verify = s.call("tasks_get", integrationArgs{"ref": entityRef(other)})
-	s.check("tasks_move", sameEntity(verify, other, b), "Move not persisted.")
+	verify = s.readEntity("tasks_get", "tasks_move", "verify destination", other, b)
+	if verify == nil {
+		return
+	}
+	other = verify
+	_, code = s.invoke("tasks_get", integrationArgs{"ref": integrationArgs{"calendar_id": a, "resource_id": other["resource_id"]}})
+	s.check("tasks_move", code == "not_found", "Source task still present or not verifiable after move.")
 	for _, task := range []integrationArgs{child, other, parent} {
 		deleted := s.call("tasks_delete", entityChange(task))
 		_, code = s.invoke("tasks_get", integrationArgs{"ref": entityRef(task)})
@@ -342,11 +393,15 @@ func (s *integrationSuite) calendars() {
 		s.check("calendar_create_event", false, "Event identity mismatch.")
 		return
 	}
-	read := s.call("calendar_get_event", integrationArgs{"ref": entityRef(event)})
-	s.check("calendar_create_event", sameEntity(read, event, a) && field(read, "title") == s.id, "Event not persisted.")
+	read := s.readEntity("calendar_get_event", "calendar_create_event", "create event", event, a)
+	if read == nil {
+		return
+	}
+	event = read
+	s.check("calendar_create_event", field(read, "title") == s.id, "Event not persisted.")
 	query := integrationArgs{"calendar_id": a, "from": start.Add(-time.Hour).Format(time.RFC3339), "to": end.Add(time.Hour).Format(time.RFC3339)}
 	list := s.call("calendar_list_events", query)
-	s.check("calendar_list_events", len(items(list)) == 1 && sameEntity(first(list), event, a) && list["truncated"] == false, "Expected one event with no truncation.")
+	s.check("calendar_list_events", len(items(list)) == 1 && sameEntity(first(list), event, a) && field(first(list), "etag") != "" && list["truncated"] == false, "Expected one event with no truncation.")
 	occ := s.call("calendar_list_occurrences", query)
 	s.check("calendar_list_occurrences", len(items(occ)) == 1 && field(first(occ), "uid") == field(event, "uid") && occ["truncated"] == false, "Expected one event occurrence.")
 	busy := s.call("calendar_freebusy", query)
@@ -359,7 +414,11 @@ func (s *integrationSuite) calendars() {
 		return
 	}
 	event = next
-	read = s.call("calendar_get_event", integrationArgs{"ref": entityRef(event)})
+	read = s.readEntity("calendar_get_event", "calendar_update_event", "edit event", event, a)
+	if read == nil {
+		return
+	}
+	event = read
 	s.check("calendar_update_event", field(read, "title") == s.id+"-updated" && field(read, "description") == "synthetic event" && field(read, "location") == "test", "Event changes not persisted.")
 	move := entityChange(event)
 	move["destination_calendar_id"] = b
@@ -369,8 +428,13 @@ func (s *integrationSuite) calendars() {
 		return
 	}
 	event = next
-	read = s.call("calendar_get_event", integrationArgs{"ref": entityRef(event)})
-	s.check("calendar_move_event", sameEntity(read, event, b), "Move not persisted.")
+	read = s.readEntity("calendar_get_event", "calendar_move_event", "verify destination", event, b)
+	if read == nil {
+		return
+	}
+	event = read
+	_, sourceCode := s.invoke("calendar_get_event", integrationArgs{"ref": integrationArgs{"calendar_id": a, "resource_id": event["resource_id"]}})
+	s.check("calendar_move_event", sourceCode == "not_found", "Source event still present or not verifiable after move.")
 	del := s.call("calendar_delete_event", entityChange(event))
 	_, code := s.invoke("calendar_get_event", integrationArgs{"ref": entityRef(event)})
 	s.check("calendar_delete_event", del != nil && del["deleted"] == true && code == "not_found", "Event deletion not confirmed.")
