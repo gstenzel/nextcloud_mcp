@@ -4,7 +4,7 @@ Connect MCP clients such as ChatGPT to your Nextcloud files, mail, calendars, ta
 
 The server runs as one stateless process or container. It uses AppAPI and the Nextcloud **OpenID Connect Provider** app, serves Streamable HTTP at `/mcp`, and has no separate database, user-token store, account-linking page or administrator account. It is independent of Context Agent and does not contact Authentik. Your Nextcloud instance can continue to use its existing login or SSO configuration.
 
-**Release status:** `0.2.0` is unreleased. GitHub Actions checks the code and builds container images at `ghcr.io/gstenzel/nextcloud_mcp`. The `main` tag tracks successful development builds; `latest` is published with stable version tags. Use a version tag or digest for reproducible deployments. App Store packaging and a manually triggered publication workflow are provided; publisher registration and managed fresh-installation acceptance remain open. See the [release guide](docs/release.md).
+**Release status:** `0.2.0` is unreleased. GitHub Actions checks the code and builds container images at `ghcr.io/gstenzel/nextcloud_mcp`. The `main` tag tracks successful development builds; `latest` is published with stable version tags. Use a version tag or digest for reproducible deployments. App Store packaging and a manually triggered publication workflow are provided; publisher registration and managed fresh-installation acceptance remain open. See the [release guide](docs/release.md). An opt-in [live integration test suite](docs/integration-tests.md) is available to administrators.
 
 ## Getting started
 

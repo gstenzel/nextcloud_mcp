@@ -116,14 +116,25 @@ func (r *mcpRuntime) getServer(_ *http.Request) *mcp.Server {
 }
 
 func (r *mcpRuntime) call(ctx context.Context, item compiledTool, raw json.RawMessage) (result *mcp.CallToolResult) {
+	principal, ok := ctx.Value(principalKey{}).(identity.Principal)
+	return r.callAs(ctx, item, raw, principal, func(ctx context.Context) error {
+		if !ok || principal.Account == "" || principal.ClientID == "" {
+			return nextcloud.Forbidden
+		}
+		return r.policy.require(ctx, item.definition.Name, principal.ClientID)
+	})
+}
+
+// callAs shares the complete tool pipeline with the private integration runner.
+// The production caller always supplies the OAuth client policy above.
+func (r *mcpRuntime) callAs(ctx context.Context, item compiledTool, raw json.RawMessage, principal identity.Principal, authorize func(context.Context) error) (result *mcp.CallToolResult) {
 	started := time.Now()
 	def := item.definition
-	principal, ok := ctx.Value(principalKey{}).(identity.Principal)
 	code := nextcloud.Forbidden
 	var status atomic.Int32
-	allowed := ok && principal.Account != "" && principal.ClientID != ""
+	allowed := principal.Account != ""
 	if allowed {
-		if err := r.policy.require(ctx, def.Name, principal.ClientID); err != nil {
+		if err := authorize(ctx); err != nil {
 			code = nextcloud.ErrorCode(err)
 			allowed = false
 		}
@@ -162,7 +173,7 @@ func (r *mcpRuntime) call(ctx context.Context, item compiledTool, raw json.RawMe
 		UserID:  principal.Account,
 		BaseURL: r.base,
 		Request: func(ctx context.Context, req nextcloud.Request) (nextcloud.Response, error) {
-			if err := r.policy.require(ctx, def.Name, principal.ClientID); err != nil {
+			if err := authorize(ctx); err != nil {
 				return nextcloud.Response{}, err
 			}
 			once.Do(func() {

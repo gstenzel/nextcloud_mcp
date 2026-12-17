@@ -111,6 +111,12 @@ setup instructions and current release limitations, see the repository README.
         <access_level>PUBLIC</access_level>
         <headers_to_exclude>[]</headers_to_exclude>
       </route>
+      <route>
+        <url>^/integration-tests\.html$</url>
+        <verb>GET,POST</verb>
+        <access_level>ADMIN</access_level>
+        <headers_to_exclude>[]</headers_to_exclude>
+      </route>
     </routes>
   </external-app>
 </info>

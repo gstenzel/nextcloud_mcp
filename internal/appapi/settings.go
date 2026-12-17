@@ -18,6 +18,8 @@ import (
 
 const toolKeyPrefix = "tool_"
 
+const IntegrationTestsKey = "integration_tests_enabled"
+
 // ToolConfigKey is the durable Nextcloud AppConfig key for an individual tool.
 // The legacy tool_status JSON map is deliberately not consulted: an upgrade
 // from that layout requires the admin to select the permitted tools again.
@@ -50,6 +52,7 @@ type settingField struct {
 	Placeholder string `json:"placeholder,omitempty"`
 }
 type settingsForm struct {
+	DocURL      string         `json:"doc_url,omitempty"`
 	ID          string         `json:"id"`
 	SectionType string         `json:"section_type"`
 	SectionID   string         `json:"section_id"`
@@ -172,7 +175,10 @@ func settingsForms(defs []tool.Definition, resourceURL string) ([]settingsForm, 
 		fmt.Sprintf("MCP Server version %s. %d tools available for administrator selection. Enable Nextcloud's OpenID Connect Provider and allow the exact OAuth client IDs below. MCP resource URL: %s. See Administration > Overview for setup warnings. Select tools individually in the following sections. Only explicitly allowed OAuth clients and enabled tools can access Nextcloud. Changes apply within two seconds. Reload the tool list in ChatGPT after changing tools. Upgrading from the old combined list? Select your tools again; the old list is not used.", appinfo.Version(), len(defs), resourceURL),
 		100, []settingField{{ID: ClientIDsKey, Title: "Allowed OAuth client IDs", Type: "text",
 			Description: "Comma-separated exact client IDs registered in the Nextcloud OIDC provider. Leave empty to deny all clients. At most 64 IDs, each up to 512 bytes; no duplicates or whitespace inside an ID.",
-			Placeholder: "client-id-1, client-id-2", Default: ""}})}
+			Placeholder: "client-id-1, client-id-2", Default: ""},
+			{ID: IntegrationTestsKey, Title: "Enable admin integration tests", Type: "checkbox", Default: false,
+				Description: "Opt-in live tests using the signed-in administrator account, including disabled tools. Open " + strings.TrimSuffix(resourceURL, "/mcp") + "/integration-tests.html after saving. Creates isolated test resources; no mail is sent."}})}
+	forms[0].DocURL = strings.TrimSuffix(resourceURL, "/mcp") + "/integration-tests.html"
 	buckets := make([][]tool.Definition, len(settingsGroups))
 	for _, def := range defs {
 		i := toolGroup(def.Name)
@@ -305,4 +311,33 @@ func (c *Client) AccessPolicy(ctx context.Context, defs []tool.Definition) (Poli
 		}
 	}
 	return result, nil
+}
+
+// IntegrationTestsEnabled is independent of the public MCP tool policy.
+func (c *Client) IntegrationTestsEnabled(ctx context.Context) (bool, error) {
+	var raw json.RawMessage
+	if err := c.ocs(ctx, http.MethodPost, []string{"api", "v1", "ex-app", "config", "get-values"}, map[string]any{"configKeys": []string{IntegrationTestsKey}}, &raw); err != nil {
+		return false, err
+	}
+	var rows []struct {
+		Key   string  `json:"configkey"`
+		Value *string `json:"configvalue"`
+	}
+	if jsonv2.Unmarshal(raw, &rows) != nil || rows == nil || len(rows) > 1 {
+		return false, ErrUnavailable
+	}
+	if len(rows) == 0 {
+		return false, nil
+	}
+	if rows[0].Key != IntegrationTestsKey || rows[0].Value == nil {
+		return false, ErrUnavailable
+	}
+	switch *rows[0].Value {
+	case "1":
+		return true, nil
+	case "", "0":
+		return false, nil
+	default:
+		return false, ErrUnavailable
+	}
 }

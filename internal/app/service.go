@@ -43,6 +43,7 @@ type Service struct {
 	beforeJWT      *rate.Limiter
 	perUser        principalLimits
 	active         chan struct{}
+	integration    integrationState
 }
 
 func New(_ context.Context, config Config, log *slog.Logger) (*Service, error) {
@@ -93,6 +94,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("PUT /enabled", s.enabled)
 	mux.HandleFunc("GET /setup_checks", s.setupChecks)
+	mux.HandleFunc("/integration-tests.html", s.integrationTests)
 	mux.HandleFunc("GET /oauth-protected-resource", s.identity.Metadata)
 	// Also useful with a dedicated ingress. The challenge always advertises the
 	// configured public metadata URL, which works behind the Nextcloud prefix.

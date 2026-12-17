@@ -236,7 +236,8 @@ func TestAppAPIStateSettingsAndPolicyProtocol(t *testing.T) {
 	if !strings.Contains(form.Description, "version "+appinfo.Version()) || !strings.Contains(form.Description, "2 tools available") {
 		t.Fatalf("missing build version or accurate catalog count: %s", form.Description)
 	}
-	if len(form.Fields) != 1 || form.Fields[0].ID != ClientIDsKey || form.Fields[0].Type != "text" || form.Fields[0].Default != "" {
+	if len(form.Fields) != 2 || form.Fields[1].ID != IntegrationTestsKey || form.Fields[1].Default != false ||
+		form.Fields[0].ID != ClientIDsKey || form.Fields[0].Type != "text" || form.Fields[0].Default != "" {
 		t.Fatal("client allowlist is not a default-deny text field")
 	}
 	files := registered["permissions_files"]

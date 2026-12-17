@@ -6,6 +6,8 @@ Initial public source version of the standalone Go ExApp. GitHub Actions builds 
 
 ### Added
 
+- Opt-in administrator integration tests using the Go SDK in-memory MCP transport and isolated synthetic fixtures, including publicly disabled tools. Live Nextcloud acceptance remains pending.
+
 - Stateless Nextcloud ExApp using Streamable HTTP MCP, AppAPI user delegation and JWT access tokens from Nextcloud's `oidc` provider.
 - Administrator-controlled OAuth client IDs and individual tools in Nextcloud's Declarative Settings at `/settings/admin/declarative_settings`.
 - Default-off tool selection with checks for discovery, execution and downstream operations; bounded settings caches fail closed.

@@ -91,28 +91,34 @@ func (c *Client) BaseURL() string { return c.config.BaseURL }
 // Authenticate validates the trusted Nextcloud-to-ExApp envelope. Its user ID
 // is deliberately not returned: only the access JWT selects the MCP account.
 func (c *Client) Authenticate(r *http.Request) error {
+	_, err := c.AuthenticatedUser(r)
+	return err
+}
+
+// AuthenticatedUser returns only the user from a verified AppAPI envelope.
+func (c *Client) AuthenticatedUser(r *http.Request) (string, error) {
 	appID, ok := singleHeader(r.Header, "Ex-App-Id")
 	if !ok || appID != c.config.AppID {
-		return ErrAuthentication
+		return "", ErrAuthentication
 	}
 	version, ok := singleHeader(r.Header, "Ex-App-Version")
 	if !ok || version == "" || len(version) > 128 || strings.ContainsFunc(version, unicode.IsControl) {
-		return ErrAuthentication
+		return "", ErrAuthentication
 	}
 	encoded, ok := singleHeader(r.Header, "Authorization-App-Api")
 	if !ok || encoded == "" || len(encoded) > 8192 {
-		return ErrAuthentication
+		return "", ErrAuthentication
 	}
 	decoded, err := base64.StdEncoding.Strict().DecodeString(encoded)
 	if err != nil {
-		return ErrAuthentication
+		return "", ErrAuthentication
 	}
 	uid, secret, found := strings.Cut(string(decoded), ":")
 	if !found || (uid != "" && !nextcloud.SegmentOK(uid)) ||
 		subtle.ConstantTimeCompare([]byte(secret), []byte(c.config.AppSecret)) != 1 {
-		return ErrAuthentication
+		return "", ErrAuthentication
 	}
-	return nil
+	return uid, nil
 }
 
 // BearerRequest normalizes the caller credential after validating the AppAPI

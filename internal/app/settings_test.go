@@ -133,7 +133,8 @@ func TestStartupSettingsSyncPublishesSeparateForms(t *testing.T) {
 	general := forms[appapi.FormID]
 	if !strings.Contains(general.Description, appinfo.Version()) ||
 		!strings.Contains(general.Description, fmt.Sprintf("%d tools available", len(defs))) ||
-		len(general.Fields) != 1 || general.Fields[0].ID != appapi.ClientIDsKey {
+		len(general.Fields) != 2 || general.Fields[0].ID != appapi.ClientIDsKey ||
+		general.Fields[1].ID != appapi.IntegrationTestsKey || general.Fields[1].Type != "checkbox" || string(general.Fields[1].Default) != "false" {
 		t.Fatal("general form is missing version/count/OAuth or contains legacy field")
 	}
 	for id, n := range catalog {
