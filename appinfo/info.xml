@@ -42,7 +42,7 @@ usable provider and an allowed client; tools remain unavailable until enabled.
 After changing enabled tools, reload the tool list in the MCP client. For
 setup instructions and current release limitations, see the repository README.
 ]]></description>
-  <version>0.2.0</version>
+  <version>0.2.0-rc-5</version>
   <licence>MIT</licence>
   <author>Gerhard Stenzel</author>
   <author>MCP Server contributors</author>
@@ -64,7 +64,7 @@ setup instructions and current release limitations, see the repository README.
     <docker-install>
       <registry>ghcr.io</registry>
       <image>gstenzel/nextcloud_mcp</image>
-      <image-tag>main</image-tag>
+      <image-tag>0.2.0-rc-5</image-tag>
     </docker-install>
     <environment-variables>
       <variable>
