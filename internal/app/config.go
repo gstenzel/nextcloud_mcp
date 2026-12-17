@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gstenzel/nextcloud_mcp/appinfo"
 	"github.com/gstenzel/nextcloud_mcp/internal/appapi"
 	"github.com/gstenzel/nextcloud_mcp/internal/identity"
 )
@@ -26,7 +27,7 @@ func LoadConfig(get func(string) string) (Config, error) {
 	appID := cmp.Or(get("APP_ID"), "nc_mcp")
 	deployment := appapi.Config{
 		BaseURL: base, AppID: appID,
-		AppVersion: cmp.Or(get("APP_VERSION"), "0.2.0"), AppSecret: get("APP_SECRET"),
+		AppVersion: cmp.Or(get("APP_VERSION"), appinfo.Version()), AppSecret: get("APP_SECRET"),
 	}
 	if deployment.AppSecret == "" {
 		return Config{}, errors.New("APP_SECRET is required")

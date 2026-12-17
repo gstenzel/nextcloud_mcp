@@ -91,32 +91,32 @@ func TestMailReadFixtureContracts(t *testing.T) {
 	}
 }
 
-func TestDraftWritesOnlyDraftFields(t *testing.T) {
+func TestPlainDraftUsesResolvableIMAPContract(t *testing.T) {
 	t.Parallel()
 	s := &nextcloud.Session{Request: func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
-		if req.Method != http.MethodPost || strings.Join(req.Segments, "/") != "index.php/apps/mail/api/drafts" {
+		if req.Method != http.MethodPost || strings.Join(req.Segments, "/") != "index.php/apps/mail/api/accounts/7/draft" {
 			t.Fatalf("unexpected draft route: %s %v", req.Method, req.Segments)
 		}
 		var payload map[string]any
 		if err := json.Unmarshal(req.Body, &payload); err != nil {
 			t.Fatal(err)
 		}
-		if payload["bodyPlain"] != "fixture" || payload["isHtml"] != false {
+		if payload["body"] != "fixture" || payload["isHtml"] != false || payload["to"] != "<fixture@example.test>" {
 			t.Fatalf("unexpected draft payload: %v", payload)
 		}
-		for _, prohibited := range []string{"sendAt", "draftId", "attachments", "requestMdn"} {
+		for _, prohibited := range []string{"sendAt", "attachments", "requestMdn"} {
 			if _, found := payload[prohibited]; found {
 				t.Fatalf("unexpected field %s", prohibited)
 			}
 		}
-		return nextcloud.Response{Status: http.StatusCreated, Body: []byte(
-			`{"status":"success","data":{"id":12,"accountId":7}}`,
+		return nextcloud.Response{Status: http.StatusOK, Body: []byte(
+			`{"id":12}`,
 		)}, nil
 	}}
 	out, err := createDraft(t.Context(), s, draftInput{
 		AccountID: 7, To: []address{{Email: "fixture@example.test"}}, Subject: "Example", Body: "fixture",
 	})
-	if err != nil || out.ID != 12 {
+	if err != nil || out.Ref.ID != 12 || out.Ref.Kind != "imap" || out.State != "draft" {
 		t.Fatalf("draft fixture: %v, %v", out, err)
 	}
 }

@@ -7,18 +7,14 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"path"
-	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
-	"github.com/gstenzel/nextcloud_mcp/internal/tool"
 )
 
 const (
@@ -26,7 +22,6 @@ const (
 	// Must not contain "<APP_ID>_": the Nextcloud frontend strips it when saving,
 	// then AppAPI finds no form and silently discards the value while replying OK.
 	FormID           = "tool_settings"
-	PolicyKey        = "tool_status"
 	ClientIDsKey     = "oidc_client_ids"
 	maxClientIDs     = 64
 	maxClientIDBytes = 512
@@ -96,28 +91,34 @@ func (c *Client) BaseURL() string { return c.config.BaseURL }
 // Authenticate validates the trusted Nextcloud-to-ExApp envelope. Its user ID
 // is deliberately not returned: only the access JWT selects the MCP account.
 func (c *Client) Authenticate(r *http.Request) error {
+	_, err := c.AuthenticatedUser(r)
+	return err
+}
+
+// AuthenticatedUser returns only the user from a verified AppAPI envelope.
+func (c *Client) AuthenticatedUser(r *http.Request) (string, error) {
 	appID, ok := singleHeader(r.Header, "Ex-App-Id")
 	if !ok || appID != c.config.AppID {
-		return ErrAuthentication
+		return "", ErrAuthentication
 	}
 	version, ok := singleHeader(r.Header, "Ex-App-Version")
 	if !ok || version == "" || len(version) > 128 || strings.ContainsFunc(version, unicode.IsControl) {
-		return ErrAuthentication
+		return "", ErrAuthentication
 	}
 	encoded, ok := singleHeader(r.Header, "Authorization-App-Api")
 	if !ok || encoded == "" || len(encoded) > 8192 {
-		return ErrAuthentication
+		return "", ErrAuthentication
 	}
 	decoded, err := base64.StdEncoding.Strict().DecodeString(encoded)
 	if err != nil {
-		return ErrAuthentication
+		return "", ErrAuthentication
 	}
 	uid, secret, found := strings.Cut(string(decoded), ":")
 	if !found || (uid != "" && !nextcloud.SegmentOK(uid)) ||
 		subtle.ConstantTimeCompare([]byte(secret), []byte(c.config.AppSecret)) != 1 {
-		return ErrAuthentication
+		return "", ErrAuthentication
 	}
-	return nil
+	return uid, nil
 }
 
 // BearerRequest normalizes the caller credential after validating the AppAPI
@@ -249,54 +250,6 @@ func (c *Client) SetProgress(ctx context.Context, progress int) error {
 	return c.ocs(ctx, http.MethodPut, []string{"ex-app", "status"}, map[string]int{"progress": progress}, &out)
 }
 
-func (c *Client) RegisterSettings(ctx context.Context, definitions []tool.Definition, resourceURL string) error {
-	type option struct {
-		Name  string `json:"name"`
-		Value string `json:"value"`
-	}
-	options := make([]option, 0, len(definitions))
-	defaults := make(map[string]bool)
-	for _, definition := range definitions {
-		if definition.NeedsWriteVerification {
-			continue
-		}
-		if !nameOK(definition.Name) {
-			return ErrConfiguration
-		}
-		if _, duplicate := defaults[definition.Name]; duplicate {
-			return ErrConfiguration
-		}
-		defaults[definition.Name] = false
-		label := definition.Name
-		if definition.App != "" {
-			label += " (" + definition.App + ")"
-		}
-		options = append(options, option{Name: label, Value: definition.Name})
-	}
-	slices.SortFunc(options, func(a, b option) int { return strings.Compare(a.Value, b.Value) })
-	form := map[string]any{
-		"id": FormID, "section_type": "admin", "section_id": "declarative_settings",
-		"title": "MCP Server", "priority": 10,
-		"description": "Enable Nextcloud's OpenID Connect Provider, register your OAuth client, then allow its exact client ID and select tools below. MCP resource URL: " + resourceURL + ". See Administration > Overview for setup warnings. Only explicitly allowed clients and enabled tools can access Nextcloud. Changes apply within two seconds. Reload the tool list in ChatGPT after changing tools.",
-		"fields": []any{map[string]any{
-			"id": PolicyKey, "title": "Enabled MCP tools", "type": "multi-checkbox",
-			"description": "Disabled tools cannot be listed or executed. Tools awaiting API write verification are omitted.",
-			"default":     defaults, "options": options,
-		}, map[string]any{
-			"id": ClientIDsKey, "title": "Allowed OAuth client IDs", "type": "text",
-			"description": "Comma-separated exact client IDs registered in the Nextcloud OIDC provider. Leave empty to deny all clients. At most 64 IDs, each up to 512 bytes; no duplicates or whitespace inside an ID.",
-			"placeholder": "client-id-1, client-id-2", "default": "",
-		}},
-	}
-	var out json.RawMessage
-	return c.ocs(ctx, http.MethodPost, []string{"api", "v1", "ui", "settings"}, map[string]any{"formScheme": form}, &out)
-}
-
-func (c *Client) UnregisterSettings(ctx context.Context) error {
-	var out json.RawMessage
-	return c.ocs(ctx, http.MethodDelete, []string{"api", "v1", "ui", "settings"}, map[string]string{"formId": FormID}, &out)
-}
-
 // SetSetupChecks opts into Nextcloud 35's authenticated /setup_checks callback.
 // It needs no public ExApp route. Only an unsupported HTTP endpoint is optional;
 // authentication failures, malformed OCS responses and outages remain errors.
@@ -326,46 +279,6 @@ func (c *Client) SetSetupChecks(ctx context.Context, enabled bool) error {
 	return nil
 }
 
-// AccessPolicy loads tool and client authorization together. A failed or
-// malformed read never returns partial grants; callers must discard stale data.
-func (c *Client) AccessPolicy(ctx context.Context) (Policy, error) {
-	var raw json.RawMessage
-	err := c.ocs(ctx, http.MethodPost, []string{"api", "v1", "ex-app", "config", "get-values"},
-		map[string]any{"configKeys": []string{PolicyKey, ClientIDsKey}}, &raw)
-	if err != nil {
-		return Policy{}, err
-	}
-	var values []struct {
-		Key   string  `json:"configkey"`
-		Value *string `json:"configvalue"`
-	}
-	// v2 rejects duplicate member names in individual rows as well as invalid
-	// UTF-8. Missing/null values differ from an intentionally empty client list.
-	if jsonv2.Unmarshal(raw, &values) != nil || len(values) > 2 {
-		return Policy{}, ErrUnavailable
-	}
-	result := Policy{Tools: map[string]bool{}, ClientIDs: []string{}}
-	seen := map[string]bool{}
-	for _, value := range values {
-		if seen[value.Key] || value.Value == nil {
-			return Policy{}, ErrUnavailable
-		}
-		seen[value.Key] = true
-		switch value.Key {
-		case PolicyKey:
-			result.Tools, err = decodePolicy(*value.Value)
-		case ClientIDsKey:
-			result.ClientIDs, err = decodeClientIDs(*value.Value)
-		default:
-			return Policy{}, ErrUnavailable
-		}
-		if err != nil {
-			return Policy{}, ErrUnavailable
-		}
-	}
-	return result, nil
-}
-
 func decodeClientIDs(value string) ([]string, error) {
 	if len(value) > maxClientIDs*(maxClientIDBytes+2) {
 		return nil, ErrUnavailable
@@ -390,39 +303,6 @@ func decodeClientIDs(value string) ([]string, error) {
 		seen[id] = true
 	}
 	return ids, nil
-}
-
-func decodePolicy(value string) (map[string]bool, error) {
-	decoder := json.NewDecoder(strings.NewReader(value))
-	token, err := decoder.Token()
-	if err != nil || token != json.Delim('{') {
-		return nil, ErrUnavailable
-	}
-	result := make(map[string]bool)
-	for decoder.More() {
-		token, err := decoder.Token()
-		key, isString := token.(string)
-		if err != nil || !isString || !nameOK(key) || len(result) >= 2048 {
-			return nil, ErrUnavailable
-		}
-		if _, duplicate := result[key]; duplicate {
-			return nil, ErrUnavailable
-		}
-		token, err = decoder.Token()
-		allowed, isBool := token.(bool)
-		if err != nil || !isBool {
-			return nil, ErrUnavailable
-		}
-		result[key] = allowed
-	}
-	if token, err = decoder.Token(); err != nil || token != json.Delim('}') {
-		return nil, ErrUnavailable
-	}
-	var extra json.RawMessage
-	if decoder.Decode(&extra) != io.EOF {
-		return nil, ErrUnavailable
-	}
-	return result, nil
 }
 
 func nameOK(name string) bool {

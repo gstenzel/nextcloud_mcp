@@ -20,9 +20,13 @@ Settings > Administration > Declarative Settings. All tools start disabled.
 The server enforces these settings when tools are listed and executed.
 
 Available tools include file search, text and Office document extraction,
-bounded binary downloads, mail reads, CalDAV reads and Collectives page reads.
-PDF extraction and write operations are not available in this release candidate.
-Nextcloud Mail and Collectives are required only for their respective tools.
+bounded downloads, conditional file writes, local/public sharing, Mail drafts,
+message management and sending, CalDAV calendar/task workflows, Collectives
+page management, app search and capability discovery. Each write is independently
+selectable. Optional MCP prompts provide passive workflow templates.
+PDF extraction is unavailable. Source and fixture checks do not replace live
+acceptance on the target deployment. Nextcloud Mail and Collectives are required
+only for their respective tools; app-version limits are documented in the repository.
 
 Requires Nextcloud 35, AppAPI and the OpenID Connect Provider app (oidc,
 H2CK/oidc) configured to issue resource-bound JWT access tokens. The built-in
@@ -105,6 +109,12 @@ setup instructions and current release limitations, see the repository README.
         <url>^/oauth-protected-resource$</url>
         <verb>GET</verb>
         <access_level>PUBLIC</access_level>
+        <headers_to_exclude>[]</headers_to_exclude>
+      </route>
+      <route>
+        <url>^/integration-tests\.html$</url>
+        <verb>GET,POST</verb>
+        <access_level>ADMIN</access_level>
         <headers_to_exclude>[]</headers_to_exclude>
       </route>
     </routes>

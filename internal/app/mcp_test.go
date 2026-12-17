@@ -17,10 +17,12 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gstenzel/nextcloud_mcp/appinfo"
 	"github.com/gstenzel/nextcloud_mcp/internal/identity"
 	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
 	"github.com/gstenzel/nextcloud_mcp/internal/observability"
 	"github.com/gstenzel/nextcloud_mcp/internal/tool"
+	servertools "github.com/gstenzel/nextcloud_mcp/internal/tools/server"
 )
 
 type testInput struct {
@@ -35,8 +37,11 @@ func fixtureTool(name string) tool.Definition {
 	return tool.New(
 		tool.Definition{Name: name, App: "Test", Description: "Read a fixture.", ReadOnly: true},
 		func(ctx context.Context, session *nextcloud.Session, in testInput) (testOutput, error) {
+			if in.ID == -2 {
+				return testOutput{}, errors.New("private upstream error")
+			}
 			if in.ID <= 0 {
-				return testOutput{}, nextcloud.InvalidArgument
+				return testOutput{}, nextcloud.WithMessage(nextcloud.InvalidArgument, "ID must be positive.")
 			}
 			_, err := session.Request(ctx, nextcloud.Request{})
 			return testOutput(in), err
@@ -94,6 +99,7 @@ func TestMCPPolicyAndTypedCalls(t *testing.T) {
 		{name: "unknown_field", arguments: map[string]any{"id": 42, "extra": true}},
 		{name: "missing_field", arguments: map[string]any{}},
 		{name: "semantic_validation", arguments: map[string]any{"id": -1}},
+		{name: "unknown_error", arguments: map[string]any{"id": -2}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			out, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -101,6 +107,23 @@ func TestMCPPolicyAndTypedCalls(t *testing.T) {
 			})
 			if err != nil || !out.IsError {
 				t.Fatalf("invalid call accepted: %v, %v", out, err)
+			}
+			if len(out.Content) != 1 {
+				t.Fatalf("unexpected error content: %v", out.Content)
+			}
+			content, ok := out.Content[0].(*mcp.TextContent)
+			if !ok {
+				t.Fatalf("expected text error content: %v", out.Content)
+			}
+			switch testCase.name {
+			case "semantic_validation":
+				if content.Text != "invalid_argument: ID must be positive." {
+					t.Fatalf("expected safe diagnostic, got %q", content.Text)
+				}
+			case "unknown_error":
+				if !strings.HasPrefix(content.Text, "upstream_unavailable: ") || strings.Contains(content.Text, "private upstream error") {
+					t.Fatalf("unsafe or missing error diagnostic: %q", content.Text)
+				}
 			}
 		})
 	}
@@ -197,6 +220,43 @@ func TestCatalogCompilesWithoutPersistence(t *testing.T) {
 		if p.allowed(p.state.Load(), def.Name) {
 			t.Fatalf("tool enabled by default: %s", def.Name)
 		}
+	}
+}
+
+func TestMCPCapabilitiesValidatesNativeNestedJSON(t *testing.T) {
+	t.Parallel()
+	defs := servertools.Definitions()
+	source := &fixturePolicy{enabled: true, clients: []string{"test-client"}, values: map[string]bool{"nextcloud_capabilities": true}}
+	p, err := newPolicy(source, defs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := newMCP(p, func(context.Context, identity.Principal) (*nextcloud.Session, error) {
+		return &nextcloud.Session{Request: func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
+			if req.Method != http.MethodGet || strings.Join(req.Segments, "/") != "ocs/v2.php/cloud/capabilities" {
+				t.Fatal("incorrect capabilities route")
+			}
+			return nextcloud.Response{Status: 200, Body: []byte(`{"ocs":{"meta":{"status":"ok","statuscode":200},"data":{"version":{"string":"35.0.0"},"capabilities":{"core":{"webdav-root":"remote.php/webdav"},"files":{"bigfilechunking":true,"versions":["1.0"],"limit":100,"optional":null}}}}}`)}, nil
+		}}, nil
+	}, "https://cloud.example.test", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(t.Context(), principalKey{}, identity.Principal{Account: "user", ClientID: "test-client"})
+	result := runtime.call(ctx, runtime.tools[0], json.RawMessage(`{}`))
+	if result.IsError {
+		t.Fatalf("native capability groups failed runtime/schema validation: %+v", result)
+	}
+	data, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Version      string                    `json:"server_version"`
+		Capabilities map[string]map[string]any `json:"capabilities"`
+	}
+	if json.Unmarshal(data, &out) != nil || out.Version != "35.0.0" || out.Capabilities["files"]["bigfilechunking"] != true || out.Capabilities["core"]["webdav-root"] != "remote.php/webdav" {
+		t.Fatalf("capabilities content not preserved: %s", data)
 	}
 }
 
@@ -351,5 +411,73 @@ func TestMCPDiscoveryDoesNotReuseExpiredSnapshot(t *testing.T) {
 	listed, err = session.ListTools(t.Context(), nil)
 	if err != nil || len(listed.Tools) != 0 {
 		t.Fatalf("expired catalog exposed: %v, %v", listed, err)
+	}
+}
+
+func TestAdminCanDiscoverEveryRegisteredTool(t *testing.T) {
+	t.Parallel()
+	defs := definitions()
+	if len(defs) != 88 {
+		t.Fatalf("unexpected catalog count: %d", len(defs))
+	}
+	values := map[string]bool{"unknown_tool": true}
+	for _, def := range defs {
+		values[def.Name] = true
+	}
+	source := &fixturePolicy{enabled: true, clients: []string{"test-client"}, values: values}
+	p, err := newPolicy(source, defs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := newMCP(p, nil, "https://cloud.example.test", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler := runtime.handler()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, nil)
+	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint: "https://mcp.example.test/mcp", DisableStandaloneSSE: true,
+		HTTPClient: &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			return w.Result(), nil
+		})},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	// Paginate the actual MCP tools/list response, rather than counting only
+	// policy entries or constructing a synthetic discovery result.
+	seen := map[string]bool{}
+	for item, err := range session.Tools(t.Context(), nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen[item.Name] {
+			t.Fatalf("duplicate tool: %s", item.Name)
+		}
+		seen[item.Name] = true
+	}
+	if len(seen) != len(defs) {
+		t.Fatalf("listed %d of %d tools", len(seen), len(defs))
+	}
+	if got := session.InitializeResult().ServerInfo.Version; got != appinfo.Version() {
+		t.Fatalf("MCP advertises %s, built version is %s", got, appinfo.Version())
+	}
+	for _, def := range defs {
+		if !seen[def.Name] {
+			t.Fatalf("not discoverable even with administrator grant: %s", def.Name)
+		}
+		if err := p.require(t.Context(), def.Name, "test-client"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.require(t.Context(), "unknown_tool", "test-client"); err == nil {
+		t.Fatal("unknown tool authorized")
 	}
 }

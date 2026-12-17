@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/time/rate"
 
+	"github.com/gstenzel/nextcloud_mcp/appinfo"
 	"github.com/gstenzel/nextcloud_mcp/internal/appapi"
 	"github.com/gstenzel/nextcloud_mcp/internal/identity"
 	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
@@ -25,20 +26,24 @@ import (
 	"github.com/gstenzel/nextcloud_mcp/internal/tools/files"
 	"github.com/gstenzel/nextcloud_mcp/internal/tools/mail"
 	"github.com/gstenzel/nextcloud_mcp/internal/tools/search"
+	"github.com/gstenzel/nextcloud_mcp/internal/tools/server"
+	"github.com/gstenzel/nextcloud_mcp/internal/tools/shares"
 )
 
 type Service struct {
-	identity  *identity.Service
-	appapi    *appapi.Client
-	policy    *policy
-	runtime   *mcpRuntime
-	log       *slog.Logger
-	origin    string
-	resource  string
-	lifecycle sync.Mutex
-	beforeJWT *rate.Limiter
-	perUser   principalLimits
-	active    chan struct{}
+	identity       *identity.Service
+	appapi         *appapi.Client
+	policy         *policy
+	runtime        *mcpRuntime
+	log            *slog.Logger
+	origin         string
+	resource       string
+	lifecycle      sync.Mutex
+	settingsSynced bool // protected by lifecycle
+	beforeJWT      *rate.Limiter
+	perUser        principalLimits
+	active         chan struct{}
+	integration    integrationState
 }
 
 func New(_ context.Context, config Config, log *slog.Logger) (*Service, error) {
@@ -77,7 +82,8 @@ func New(_ context.Context, config Config, log *slog.Logger) (*Service, error) {
 	return service, nil
 }
 
-// There are no stores, background refreshers or credential sessions to close.
+// There are no stores or credential sessions to close. Startup settings sync
+// uses the caller-owned process context.
 func (s *Service) Close() error { return nil }
 
 func (s *Service) Handler() http.Handler {
@@ -88,6 +94,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.HandleFunc("PUT /enabled", s.enabled)
 	mux.HandleFunc("GET /setup_checks", s.setupChecks)
+	mux.HandleFunc("/integration-tests.html", s.integrationTests)
 	mux.HandleFunc("GET /oauth-protected-resource", s.identity.Metadata)
 	// Also useful with a dedicated ingress. The challenge always advertises the
 	// configured public metadata URL, which works behind the Nextcloud prefix.
@@ -137,10 +144,11 @@ func (s *Service) enabled(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var err error
 	if values[0] == "0" {
+		s.settingsSynced = false
 		err = s.appapi.UnregisterSettings(ctx)
 		err = errors.Join(err, s.registerSetupChecks(ctx, false))
 	} else {
-		err = s.appapi.RegisterSettings(ctx, s.policy.defs, s.resource)
+		err = s.registerSettings(ctx)
 		if err == nil {
 			err = s.registerSetupChecks(ctx, true)
 		}
@@ -156,6 +164,58 @@ func (s *Service) enabled(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.InfoContext(ctx, "ExApp lifecycle applied", "enabled", values[0] == "1", "request_id", observability.RequestID(ctx))
 	writeJSON(w, map[string]string{"error": ""})
+}
+
+// SyncSettings updates the persisted form after an image-only upgrade, where
+// AppAPI may not send another /enabled callback. Registering the same form ID
+// replaces its schema, not the administrator's stored AppConfig values.
+// It retries transient failures without blocking heartbeat, OIDC or MCP.
+func (s *Service) SyncSettings(ctx context.Context) {
+	for ctx.Err() == nil {
+		if err := s.syncSettingsOnce(ctx); err == nil {
+			return
+		} else if ctx.Err() == nil {
+			s.log.WarnContext(ctx, "Nextcloud settings sync failed; will retry",
+				"code", string(nextcloud.ErrorCode(err)))
+		}
+		timer := time.NewTimer(10 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *Service) syncSettingsOnce(ctx context.Context) error {
+	// Serialize with the authenticated enable/disable callbacks. A pending
+	// disable closes the lifecycle gate before acquiring this same lock.
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	if s.settingsSynced || !s.policy.gate.Load().enabled {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	enabled, err := s.appapi.State(ctx)
+	if err != nil || !enabled {
+		// A disabled or fresh installation is registered by /enabled.
+		return err
+	}
+	return s.registerSettings(ctx)
+}
+
+// Caller holds lifecycle. Never writes administrator grants or oidc_client_ids.
+func (s *Service) registerSettings(ctx context.Context) error {
+	if err := s.appapi.RegisterSettings(ctx, s.policy.defs, s.resource); err != nil {
+		return err
+	}
+	s.settingsSynced = true
+	s.log.InfoContext(ctx, "Nextcloud settings forms registered",
+		"event", "settings_registered", "version", appinfo.Version(),
+		"available_tools", len(s.policy.defs))
+	return nil
 }
 
 func (s *Service) registerSetupChecks(ctx context.Context, enabled bool) error {
@@ -192,7 +252,7 @@ func (s *Service) setupChecks(w http.ResponseWriter, r *http.Request) {
 		return setupCheck{Status: "warning", Text: text,
 			LinkURL: "https://github.com/gstenzel/nextcloud_mcp/blob/main/exapp/README.md", LinkLabel: "Setup instructions"}
 	}
-	policy, err := s.appapi.AccessPolicy(ctx)
+	policy, err := s.appapi.AccessPolicy(ctx, s.policy.defs)
 	if err != nil {
 		checks["policy"] = warning("MCP Server cannot read its Nextcloud admin settings. Tool access remains denied when the current policy expires. Check AppAPI connectivity and configuration.")
 	} else {
@@ -288,6 +348,9 @@ func rateLimited(w http.ResponseWriter) {
 func definitions() []tool.Definition {
 	defs := files.Definitions()
 	defs = append(defs, search.Definitions([]string{"files"})...)
+	defs = append(defs, search.AppDefinitions()...)
+	defs = append(defs, server.Definitions()...)
+	defs = append(defs, shares.Definitions()...)
 	defs = append(defs, mail.Definitions()...)
 	defs = append(defs, caldav.Definitions()...)
 	defs = append(defs, collectives.Definitions()...)

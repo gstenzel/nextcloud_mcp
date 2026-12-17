@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gstenzel/nextcloud_mcp/appinfo"
 	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
 	"github.com/gstenzel/nextcloud_mcp/internal/tool"
 )
@@ -152,8 +153,8 @@ func writeOCS(t *testing.T, w http.ResponseWriter, data any) {
 
 func TestAppAPIStateSettingsAndPolicyProtocol(t *testing.T) {
 	t.Parallel()
-	var registered map[string]any
-	var storedPolicy = `{"files_list":true,"files_read":false}`
+	registered := map[string]settingsForm{}
+	var unregistered []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization-App-Api") != base64.StdEncoding.EncodeToString([]byte(":"+testSecret)) ||
 			r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Ex-App-Id") != "nc_mcp" ||
@@ -173,26 +174,36 @@ func TestAppAPIStateSettingsAndPolicyProtocol(t *testing.T) {
 			}
 			writeOCS(t, w, []any{})
 		case "POST /installation/ocs/v2.php/apps/app_api/api/v1/ui/settings":
-			if json.NewDecoder(r.Body).Decode(&registered) != nil {
+			var input struct {
+				Form settingsForm `json:"formScheme"`
+			}
+			if json.NewDecoder(r.Body).Decode(&input) != nil {
 				t.Error("invalid settings request")
 			}
+			registered[input.Form.ID] = input.Form
 			writeOCS(t, w, []any{})
 		case "DELETE /installation/ocs/v2.php/apps/app_api/api/v1/ui/settings":
 			var input struct {
 				FormID string `json:"formId"`
 			}
-			if json.NewDecoder(r.Body).Decode(&input) != nil || input.FormID != FormID {
+			if json.NewDecoder(r.Body).Decode(&input) != nil || input.FormID == "" {
 				t.Error("incorrect unregister request")
+			}
+			unregistered = append(unregistered, input.FormID)
+			if _, ok := registered[input.FormID]; !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
 			}
 			writeOCS(t, w, []any{})
 		case "POST /installation/ocs/v2.php/apps/app_api/api/v1/ex-app/config/get-values":
 			var input struct {
 				Keys []string `json:"configKeys"`
 			}
-			if json.NewDecoder(r.Body).Decode(&input) != nil || !slices.Equal(input.Keys, []string{PolicyKey, ClientIDsKey}) {
+			if json.NewDecoder(r.Body).Decode(&input) != nil || !slices.Equal(input.Keys, []string{ClientIDsKey, ToolConfigKey("files_list"), ToolConfigKey("files_write")}) {
 				t.Error("incorrect appconfig keys")
 			}
-			writeOCS(t, w, []map[string]string{{"configkey": PolicyKey, "configvalue": storedPolicy}, {"configkey": ClientIDsKey, "configvalue": "client-1, client-2"}})
+			writeOCS(t, w, []map[string]string{{"configkey": ToolConfigKey("files_list"), "configvalue": "1"},
+				{"configkey": ToolConfigKey("files_write"), "configvalue": "0"}, {"configkey": ClientIDsKey, "configvalue": "client-1, client-2"}})
 		default:
 			t.Errorf("unexpected endpoint %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(404)
@@ -208,35 +219,49 @@ func TestAppAPIStateSettingsAndPolicyProtocol(t *testing.T) {
 	}
 	defs := []tool.Definition{
 		{Name: "files_list", App: "files", ReadOnly: true},
-		{Name: "files_unverified", App: "files", NeedsWriteVerification: true},
+		{Name: "files_write", App: "files"},
 	}
 	resource := "https://cloud.example/installation/exapps/nc_mcp/mcp"
 	if err := c.RegisterSettings(t.Context(), defs, resource); err != nil {
 		t.Fatal(err)
 	}
-	form := registered["formScheme"].(map[string]any)
-	if form["section_type"] != "admin" || form["section_id"] != "declarative_settings" {
-		t.Fatal("settings form not admin-only")
+	if len(registered) != 2 {
+		t.Fatalf("want two separate forms, got %d", len(registered))
 	}
-	if form["title"] != "MCP Server" || !strings.Contains(form["description"].(string), resource) {
-		t.Fatal("settings form is missing setup guidance or canonical resource")
+	form := registered[FormID]
+	if form.SectionType != "admin" || form.SectionID != "declarative_settings" ||
+		form.Title != "MCP Server – General" || !strings.Contains(form.Description, resource) {
+		t.Fatal("settings form is missing admin-only setup guidance or canonical resource")
 	}
-	field := form["fields"].([]any)[0].(map[string]any)
-	defaults := field["default"].(map[string]any)
-	if len(defaults) != 1 || defaults["files_list"] != false || len(field["options"].([]any)) != 1 {
-		t.Fatal("new tools enabled or unverified tool offered")
+	if !strings.Contains(form.Description, "version "+appinfo.Version()) || !strings.Contains(form.Description, "2 tools available") {
+		t.Fatalf("missing build version or accurate catalog count: %s", form.Description)
 	}
-	clientField := form["fields"].([]any)[1].(map[string]any)
-	if clientField["id"] != ClientIDsKey || clientField["type"] != "text" || clientField["default"] != "" {
+	if len(form.Fields) != 2 || form.Fields[1].ID != IntegrationTestsKey || form.Fields[1].Default != false ||
+		form.Fields[0].ID != ClientIDsKey || form.Fields[0].Type != "text" || form.Fields[0].Default != "" {
 		t.Fatal("client allowlist is not a default-deny text field")
 	}
-	policy, err := c.AccessPolicy(t.Context())
-	if err != nil || !policy.Tools["files_list"] || policy.Tools["files_read"] || policy.Tools["missing"] || !slices.Equal(policy.ClientIDs, []string{"client-1", "client-2"}) {
-		t.Fatalf("incorrect policy decode: %v", err)
+	files := registered["permissions_files"]
+	if files.SectionType != "admin" || files.Priority >= form.Priority || len(files.Fields) != 2 {
+		t.Fatal("files group missing or misordered")
+	}
+	for i, name := range []string{"files_list", "files_write"} {
+		field := files.Fields[i]
+		if field.ID != ToolConfigKey(name) || field.Type != "checkbox" || field.Default != false ||
+			!strings.Contains(field.Description, name) {
+			t.Fatalf("bad checkbox %v", field)
+		}
+	}
+	policy, err := c.AccessPolicy(t.Context(), defs)
+	if err != nil || !policy.Tools["files_list"] || policy.Tools["files_write"] || policy.Tools["missing"] || !slices.Equal(policy.ClientIDs, []string{"client-1", "client-2"}) {
+		t.Fatalf("incorrect policy decode: %v, %v", policy, err)
 	}
 	if err := c.UnregisterSettings(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	if len(unregistered) != 9 || unregistered[0] != FormID || !slices.Contains(unregistered, "permissions_files") {
+		t.Fatalf("incomplete unregister: %v", unregistered)
+	}
+
 }
 
 func TestAppAPIRejectsOCSFailureAndMalformedState(t *testing.T) {
@@ -301,21 +326,6 @@ func TestSetupCheckRegistrationContract(t *testing.T) {
 	}
 }
 
-func TestPolicyFailsClosed(t *testing.T) {
-	t.Parallel()
-	for _, input := range []string{"null", "[]", "", `{"files_list":null}`, `{"files_list":"true"}`, `{"files_list":1}`,
-		`{"files_list":true,"files_list":false}`, `{"files_list":true} {}`, `{"../files":true}`} {
-		if policy, err := decodePolicy(input); err != ErrUnavailable || policy != nil {
-			t.Errorf("accepted invalid policy: %s", input)
-		}
-	}
-	for _, input := range []string{`{}`, `{"files_list":false}`, `{"files_list":true}`} {
-		if _, err := decodePolicy(input); err != nil {
-			t.Errorf("rejected valid policy: %s", input)
-		}
-	}
-}
-
 func TestSessionRejectsEmptyOrUnsafeSubject(t *testing.T) {
 	t.Parallel()
 	c := testClient(t, "https://cloud.example.test", nil)
@@ -329,8 +339,14 @@ func TestSessionRejectsEmptyOrUnsafeSubject(t *testing.T) {
 
 func TestFormIDSurvivesFrontendPrefixStripping(t *testing.T) {
 	// Mirrors DeclarativeSection.vue: formId.replace(app + "_", "")
-	if got := strings.Replace(FormID, "nc_mcp_", "", 1); got != FormID {
-		t.Fatalf("browser would save to form %q, registered is %q", got, FormID)
+	ids := []string{FormID}
+	for _, group := range settingsGroups {
+		ids = append(ids, group.id)
+	}
+	for _, id := range ids {
+		if got := strings.Replace(id, "nc_mcp_", "", 1); got != id {
+			t.Fatalf("browser would save to form %q, registered is %q", got, id)
+		}
 	}
 }
 
@@ -343,19 +359,24 @@ func TestAccessPolicyMissingAndMalformedConfiguration(t *testing.T) {
 		wantError   bool
 	}{
 		{name: "first startup", data: `[]`},
-		{name: "old tools retained but no clients authorized", data: `[{"configkey":"tool_status","configvalue":"{\"files_list\":true}"}]`, wantTools: 1},
+		{name: "one enabled", data: `[{"configkey":"tool_files_list","configvalue":"1"}]`, wantTools: 1},
+		{name: "explicitly disabled", data: `[{"configkey":"tool_files_list","configvalue":"0"}]`, wantTools: 1},
+		{name: "PHP false", data: `[{"configkey":"tool_files_list","configvalue":""}]`, wantTools: 1},
 		{name: "client but no tools", data: `[{"configkey":"oidc_client_ids","configvalue":"test-client"}]`, wantClients: 1},
 		{name: "empty clients", data: `[{"configkey":"oidc_client_ids","configvalue":""}]`},
 		{name: "null data", data: `null`, wantError: true},
 		{name: "object data", data: `{}`, wantError: true},
 		{name: "duplicate rows", data: `[{"configkey":"oidc_client_ids","configvalue":"one"},{"configkey":"oidc_client_ids","configvalue":"two"}]`, wantError: true},
-		{name: "duplicate row key", data: `[{"configkey":"tool_status","configkey":"oidc_client_ids","configvalue":"client"}]`, wantError: true},
+		{name: "duplicate row key", data: `[{"configkey":"tool_files_list","configkey":"oidc_client_ids","configvalue":"client"}]`, wantError: true},
 		{name: "unknown key", data: `[{"configkey":"unexpected","configvalue":"client"}]`, wantError: true},
+		{name: "old policy not a recognized grant", data: `[{"configkey":"tool_status","configvalue":"{\"files_list\":true}"}]`, wantError: true},
 		{name: "missing value", data: `[{"configkey":"oidc_client_ids"}]`, wantError: true},
 		{name: "null value", data: `[{"configkey":"oidc_client_ids","configvalue":null}]`, wantError: true},
+		{name: "numeric rather than config string", data: `[{"configkey":"tool_files_list","configvalue":1}]`, wantError: true},
 		{name: "wrong type", data: `[{"configkey":"oidc_client_ids","configvalue":["client"]}]`, wantError: true},
-		{name: "malformed clients invalidate tools", data: `[{"configkey":"tool_status","configvalue":"{\"files_list\":true}"},{"configkey":"oidc_client_ids","configvalue":"one,,two"}]`, wantError: true},
-		{name: "malformed tools invalidate clients", data: `[{"configkey":"oidc_client_ids","configvalue":"client"},{"configkey":"tool_status","configvalue":"{\"files_list\":\"true\"}"}]`, wantError: true},
+		{name: "malformed clients invalidate tools", data: `[{"configkey":"tool_files_list","configvalue":"1"},{"configkey":"oidc_client_ids","configvalue":"one,,two"}]`, wantError: true},
+		{name: "malformed tools invalidate clients", data: `[{"configkey":"oidc_client_ids","configvalue":"client"},{"configkey":"tool_files_list","configvalue":"true"}]`, wantError: true},
+		{name: "noncanonical positive value", data: `[{"configkey":"tool_files_list","configvalue":"2"}]`, wantError: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -364,14 +385,14 @@ func TestAccessPolicyMissingAndMalformedConfiguration(t *testing.T) {
 			}))
 			defer server.Close()
 			client := testClient(t, server.URL, server.Client())
-			policy, err := client.AccessPolicy(t.Context())
+			policy, err := client.AccessPolicy(t.Context(), []tool.Definition{{Name: "files_list"}})
 			if tc.wantError {
 				if err != ErrUnavailable || policy.Tools != nil || policy.ClientIDs != nil {
 					t.Fatalf("malformed settings returned partial grants: %+v, %v", policy, err)
 				}
 				return
 			}
-			if err != nil || len(policy.Tools) != tc.wantTools || len(policy.ClientIDs) != tc.wantClients {
+			if err != nil || len(policy.Tools) != tc.wantTools || len(policy.ClientIDs) != tc.wantClients || policy.Tools["files_list"] != (tc.name == "one enabled") {
 				t.Fatalf("settings: %+v, %v", policy, err)
 			}
 		})
@@ -405,5 +426,42 @@ func TestClientAllowlistParsingIsBoundedAndExact(t *testing.T) {
 		if got, err := decodeClientIDs(input); err != ErrUnavailable || got != nil {
 			t.Error("invalid or duplicate client IDs accepted")
 		}
+	}
+}
+
+func TestSettingsRejectInvalidCatalog(t *testing.T) {
+	t.Parallel()
+	for _, defs := range [][]tool.Definition{
+		{{Name: "files_list"}, {Name: "files_list"}},
+		{{Name: "../files"}},
+		{{Name: strings.Repeat("a", 60)}}, // tool_ would exceed AppAPI's 64-byte field ID limit
+		{{Name: ""}},
+	} {
+		if _, err := settingsForms(defs, "https://cloud.example/mcp"); err != ErrConfiguration {
+			t.Fatalf("invalid catalog was registered: %v", defs)
+		}
+	}
+}
+
+func TestSettingsSortReadThenWriteThenDestructive(t *testing.T) {
+	t.Parallel()
+	defs := []tool.Definition{
+		{Name: "files_delete", Destructive: true},
+		{Name: "files_create"},
+		{Name: "files_list", ReadOnly: true},
+		{Name: "files_stat", ReadOnly: true},
+	}
+	forms, err := settingsForms(defs, "https://cloud.example/mcp")
+	if err != nil || len(forms) != 2 {
+		t.Fatalf("forms: %v %v", forms, err)
+	}
+	want := []string{"files_list", "files_stat", "files_create", "files_delete"}
+	for i, field := range forms[1].Fields {
+		if field.ID != ToolConfigKey(want[i]) || field.Default != false {
+			t.Fatalf("unexpected switch ordering or default: %v", field)
+		}
+	}
+	if !strings.HasPrefix(forms[1].Fields[3].Title, "Write (destructive)") {
+		t.Fatal("missing destructive label")
 	}
 }

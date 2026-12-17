@@ -35,13 +35,14 @@ type collective struct {
 }
 
 type page struct {
-	CollectiveID int64  `json:"collective_id"`
-	ID           int64  `json:"page_id"`
-	ParentID     int64  `json:"parent_id"`
-	Title        string `json:"title"`
-	ModifiedAt   string `json:"modified_at,omitempty"`
-	Path         string `json:"path,omitempty"`
-	ETag         string `json:"etag,omitempty"`
+	CollectiveID   int64  `json:"collective_id"`
+	ID             int64  `json:"page_id"`
+	ParentID       int64  `json:"parent_id"`
+	Title          string `json:"title"`
+	ModifiedAt     string `json:"modified_at,omitempty"`
+	Path           string `json:"path,omitempty"`
+	ETag           string `json:"etag,omitempty"`
+	TrashTimestamp *int64 `json:"trash_timestamp,omitempty" jsonschema:"Unix timestamp reported by Collectives when this page entered its trash."`
 }
 
 type list[T any] struct {
@@ -91,6 +92,7 @@ type apiPage struct {
 	ParentID       int64  `json:"parentId"`
 	Title          string `json:"title"`
 	Timestamp      int64  `json:"timestamp"`
+	TrashTimestamp *int64 `json:"trashTimestamp"`
 	CollectivePath string `json:"collectivePath"`
 	FilePath       string `json:"filePath"`
 	FileName       string `json:"fileName"`
@@ -112,12 +114,15 @@ func Definitions() []tool.Definition {
 		tool.New(read("collectives_search_pages", "Search for pages within one collective."), searchPages),
 		tool.New(tool.Definition{
 			Name: "collectives_create_page", App: "Collectives",
-			Description:            "Create a page below an existing parent. Nextcloud manages the parent page's storage.",
-			NeedsWriteVerification: true,
+			Description: "Create a page below an existing parent. Nextcloud manages the parent page's storage.",
 		}, createPage),
 	}
+	defs = append(defs, writeDefinitions()...)
 	for i := range defs {
 		props := defs[i].InputSchema.Properties
+		if defs[i].Name == "collectives_delete_page" {
+			defs[i].OutputSchema.Properties["recoverability"].Enum = []any{"trash_reported", "not_reported"}
+		}
 		for _, name := range []string{"collective_id", "page_id", "parent_page_id"} {
 			if p := props[name]; p != nil {
 				p.Minimum, p.Maximum = new(1.0), new(float64(maxID))
@@ -296,6 +301,7 @@ func ocs(
 		Header: http.Header{"Accept": {"application/json"}},
 		Body:   body, MaxBytes: maxResultBytes, Expected: []int{http.StatusOK},
 	}
+	req.Header.Set("OCS-APIRequest", "true")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -310,8 +316,12 @@ func normalizePage(id int64, raw apiPage) (page, error) {
 	if !validID(raw.ID) || raw.ParentID < 0 || raw.ParentID > maxID || raw.Title == "" {
 		return page{}, nextcloud.Unavailable
 	}
+	if raw.TrashTimestamp != nil && (*raw.TrashTimestamp <= 0 || *raw.TrashTimestamp > 253402300799) {
+		return page{}, nextcloud.Unavailable
+	}
 	result := page{
 		CollectiveID: id, ID: raw.ID, ParentID: raw.ParentID, Title: clip(raw.Title, 256),
+		TrashTimestamp: raw.TrashTimestamp,
 	}
 	if raw.Timestamp > 0 && raw.Timestamp <= 253402300799 {
 		result.ModifiedAt = time.Unix(raw.Timestamp, 0).UTC().Format(time.RFC3339)

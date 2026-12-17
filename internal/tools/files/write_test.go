@@ -17,7 +17,7 @@ func TestWriteRequests(t *testing.T) {
 	tests := []struct {
 		name, method, path, body string
 		wantStatus               int
-		confirmed                bool
+		conditional              bool
 		run                      func(*testing.T, *nextcloud.Session) error
 	}{
 		{
@@ -38,36 +38,36 @@ func TestWriteRequests(t *testing.T) {
 		},
 		{
 			name: "update", method: http.MethodPut, path: "Work & Life.txt", body: "new",
-			wantStatus: 204, confirmed: true,
+			wantStatus: 204, conditional: true,
 			run: func(t *testing.T, s *nextcloud.Session) error {
 				_, err := updateFile(t.Context(), s, updateInput{
-					Ref: ref, Content: "new", Encoding: "utf8", ExpectedETag: etag, Approval: true,
+					Ref: ref, Content: "new", Encoding: "utf8", ExpectedETag: etag,
 				})
 				return err
 			},
 		},
 		{
-			name: "copy", method: "COPY", path: "Work & Life.txt", wantStatus: 201, confirmed: true,
+			name: "copy", method: "COPY", path: "Work & Life.txt", wantStatus: 201, conditional: true,
 			run: func(t *testing.T, s *nextcloud.Session) error {
 				_, err := transfer("COPY")(t.Context(), s, transferInput{
-					Source: ref, Destination: "/docs/new.txt", ExpectedETag: etag, Approval: true,
+					Source: ref, Destination: "/docs/new.txt", ExpectedETag: etag,
 				})
 				return err
 			},
 		},
 		{
-			name: "move", method: "MOVE", path: "Work & Life.txt", wantStatus: 201, confirmed: true,
+			name: "move", method: "MOVE", path: "Work & Life.txt", wantStatus: 201, conditional: true,
 			run: func(t *testing.T, s *nextcloud.Session) error {
 				_, err := transfer("MOVE")(t.Context(), s, transferInput{
-					Source: ref, Destination: "/docs/new.txt", ExpectedETag: etag, Approval: true,
+					Source: ref, Destination: "/docs/new.txt", ExpectedETag: etag,
 				})
 				return err
 			},
 		},
 		{
-			name: "delete", method: http.MethodDelete, path: "Work & Life.txt", wantStatus: 204, confirmed: true,
+			name: "delete", method: http.MethodDelete, path: "Work & Life.txt", wantStatus: 204, conditional: true,
 			run: func(t *testing.T, s *nextcloud.Session) error {
-				result, err := deleteFile(t.Context(), s, deleteInput{Ref: ref, ExpectedETag: etag, Approval: true})
+				result, err := deleteFile(t.Context(), s, deleteInput{Ref: ref, ExpectedETag: etag})
 				if err == nil && (!result.Deleted || result.Path != samplePath) {
 					t.Fatalf("unexpected result %+v", result)
 				}
@@ -98,7 +98,7 @@ func TestWriteRequests(t *testing.T) {
 					!slices.Equal(req.Expected, []int{tc.wantStatus}) || string(req.Body) != tc.body {
 					t.Fatalf("unexpected write request: %+v", req)
 				}
-				if tc.confirmed {
+				if tc.conditional {
 					if req.Header.Get("If-Match") != etag {
 						t.Fatalf("missing write precondition: %+v", req.Header)
 					}
@@ -132,21 +132,21 @@ func TestWriteConflictNeverCallsMutation(t *testing.T) {
 	})
 	_, err := updateFile(t.Context(), session, updateInput{
 		Ref: reference{Path: new(samplePath)}, Content: "new", Encoding: "utf8",
-		ExpectedETag: `"stale"`, Approval: true,
+		ExpectedETag: `"stale"`,
 	})
 	if writes != 0 || !errors.Is(err, nextcloud.Conflict) {
 		t.Fatalf("got %d writes and error %v, want conflict without writes", writes, err)
 	}
 }
 
-func TestMissingApprovalNeverCallsUpstream(t *testing.T) {
+func TestMissingETagNeverCallsUpstream(t *testing.T) {
 	t.Parallel()
 	session := fakeSession(func(context.Context, nextcloud.Request) (nextcloud.Response, error) {
-		t.Fatal("unapproved request reached Nextcloud")
+		t.Fatal("unconditional write reached Nextcloud")
 		return nextcloud.Response{}, nil
 	})
 	_, err := deleteFile(t.Context(), session, deleteInput{
-		Ref: reference{Path: new(samplePath)}, ExpectedETag: `"revision"`,
+		Ref: reference{Path: new(samplePath)},
 	})
 	if !errors.Is(err, nextcloud.InvalidArgument) {
 		t.Fatalf("got %v, want invalid_argument", err)

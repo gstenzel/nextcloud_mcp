@@ -11,19 +11,20 @@ import (
 )
 
 type Event struct {
-	CalendarID  string `json:"calendar_id"`
-	ResourceID  string `json:"resource_id"`
-	UID         string `json:"uid"`
-	ETag        string `json:"etag"`
-	Title       string `json:"title"`
-	Start       string `json:"start"`
-	End         string `json:"end"`
-	AllDay      bool   `json:"all_day"`
-	Timezone    string `json:"timezone,omitempty"`
-	Description string `json:"description,omitempty"`
-	Location    string `json:"location,omitempty"`
-	Status      string `json:"status,omitempty"`
-	Recurring   bool   `json:"recurring"`
+	CalendarID   string `json:"calendar_id"`
+	ResourceID   string `json:"resource_id"`
+	UID          string `json:"uid"`
+	ETag         string `json:"etag"`
+	Title        string `json:"title"`
+	Start        string `json:"start"`
+	End          string `json:"end"`
+	AllDay       bool   `json:"all_day"`
+	Timezone     string `json:"timezone,omitempty"`
+	Description  string `json:"description,omitempty"`
+	Location     string `json:"location,omitempty"`
+	Status       string `json:"status,omitempty"`
+	Recurring    bool   `json:"recurring"`
+	RecurrenceID string `json:"recurrence_id,omitempty" jsonschema:"Original instance start identifying a server-expanded occurrence; it can differ from start for an exception."`
 }
 
 type EventList struct {
@@ -59,16 +60,14 @@ type EventPatch struct {
 }
 
 type Change struct {
-	Ref                   EntityRef `json:"ref"`
-	ExpectedETag          string    `json:"expected_etag" jsonschema:"Strong ETag from the previous get or list."`
-	HumanHasGivenApproval bool      `json:"human_has_given_approval" jsonschema:"Set true only when the human explicitly confirmed this action."`
+	Ref          EntityRef `json:"ref"`
+	ExpectedETag string    `json:"expected_etag" jsonschema:"Strong ETag from the previous get or list."`
 }
 
 type EventUpdate struct {
-	Ref                   EntityRef  `json:"ref"`
-	ExpectedETag          string     `json:"expected_etag" jsonschema:"Strong ETag from the previous get or list."`
-	Patch                 EventPatch `json:"patch"`
-	HumanHasGivenApproval bool       `json:"human_has_given_approval" jsonschema:"Set true only when the human explicitly confirmed this action."`
+	Ref          EntityRef  `json:"ref"`
+	ExpectedETag string     `json:"expected_etag" jsonschema:"Strong ETag from the previous get or list."`
+	Patch        EventPatch `json:"patch"`
 }
 
 type Deleted struct {
@@ -194,10 +193,14 @@ func toEvent(ref EntityRef, tag string, o calendarObject) (Event, error) {
 	default:
 		return Event{}, nextcloud.Unsupported
 	}
+	recurrence, err := readTime(c, "RECURRENCE-ID")
+	if err != nil {
+		return Event{}, err
+	}
 	return Event{
 		CalendarID: ref.CalendarID, ResourceID: ref.ResourceID, UID: c.text("UID"), ETag: tag,
 		Title: title, Start: start.String(), End: end.String(), AllDay: start.date, Timezone: tz,
-		Description: description, Location: location, Status: status, Recurring: o.recurring,
+		Description: description, Location: location, Status: status, Recurring: o.recurring, RecurrenceID: recurrence.String(),
 	}, nil
 }
 
@@ -352,7 +355,7 @@ func updateText(c *component, name string, value *string) {
 }
 
 func checkedMutation(ctx context.Context, s *nextcloud.Session, in Change, kind string) (calendarObject, error) {
-	if !in.HumanHasGivenApproval || !strongETag(in.ExpectedETag) || !validRef(in.Ref) {
+	if !strongETag(in.ExpectedETag) || !validRef(in.Ref) {
 		return calendarObject{}, nextcloud.InvalidArgument
 	}
 	o, tag, err := getObject(ctx, s, in.Ref, kind, true)
@@ -376,7 +379,7 @@ func eventUpdate(ctx context.Context, s *nextcloud.Session, in EventUpdate) (Eve
 		return Event{}, err
 	}
 	o, err := checkedMutation(ctx, s, Change{
-		Ref: in.Ref, ExpectedETag: in.ExpectedETag, HumanHasGivenApproval: in.HumanHasGivenApproval,
+		Ref: in.Ref, ExpectedETag: in.ExpectedETag,
 	}, eventKind)
 	if err != nil {
 		return Event{}, err
@@ -393,8 +396,10 @@ func saveEvent(ctx context.Context, s *nextcloud.Session, ref EntityRef, obj cal
 	if err != nil {
 		return Event{}, err
 	}
-	out.ETag, err = putObject(ctx, s, ref, obj, expected)
-	return out, err
+	if err := putObject(ctx, s, ref, obj, expected); err != nil {
+		return Event{}, err
+	}
+	return readAfterWrite(ctx, s, ref, obj, out, toEvent), nil
 }
 
 func deleteObject(ctx context.Context, s *nextcloud.Session, in Change, kind string) (Deleted, error) {

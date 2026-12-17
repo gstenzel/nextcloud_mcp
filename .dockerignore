@@ -4,4 +4,7 @@
 !go.sum
 !cmd
 !internal
+!appinfo
+!appinfo/info.xml
+!appinfo/version.go
 !LICENSE

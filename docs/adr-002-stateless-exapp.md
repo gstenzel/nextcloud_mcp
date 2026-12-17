@@ -13,20 +13,20 @@ The built-in `oauth2` app, the `user_oidc` login integration and the `oidc` prov
 
 Nextcloud stores OAuth clients, grants, consent and the ExApp's settings. The Go process retains only bounded caches and rate limits in RAM. It needs no database, keyring, browser sessions or persistent volume; an AppAPI-managed Kubernetes backend may still allocate a volume as part of its deployment convention. `APP_SECRET` is a platform delegation credential, not a per-user scope-limited credential.
 
-The generated, administrator-only Declarative Settings form is available at `/settings/admin/declarative_settings` under MCP Server. It has the stable form ID `tool_settings`. AppAPI stores two keys in Nextcloud AppConfig:
+Generated administrator-only Declarative Settings forms are available at `/settings/admin/declarative_settings` under MCP Server. The General form retains ID `tool_settings`; domain forms use stable IDs `permissions_mail`, `permissions_files`, `permissions_sharing`, `permissions_calendar`, `permissions_tasks`, `permissions_collectives`, `permissions_search`, and `permissions_system`. Nextcloud stores a separate AppConfig key per tool:
 
 | Key | Representation | Default |
 |---|---|---|
 | `oidc_client_ids` | Text containing comma-separated, exact OAuth client IDs | Empty; deny every client |
-| `tool_status` | JSON object mapping tool names to booleans | Missing/new tool names are disabled |
+| `tool_<tool_name>` | String `1` or `0` from the native checkbox; empty is false | Missing/new tools are disabled |
 
-Client permissions belong to Nextcloud administration rather than deployment environment variables. There is no `NCMCP_OIDC_CLIENT_IDS` fallback. Both keys are requested together and published as one validated in-process configuration; this is not a claim that AppAPI reads them in a database transaction. Invalid or unavailable data fails closed.
+Client permissions belong to Nextcloud administration rather than deployment environment variables. There is no `NCMCP_OIDC_CLIENT_IDS` fallback. The client key and all known tool keys are requested together and published as one validated in-process configuration; this is not a claim that AppAPI reads them in a database transaction. Invalid or unavailable data fails closed.
 
-The settings cache has a maximum two-second TTL per process, with no stale-while-revalidate. The policy is rechecked at MCP boundaries and before upstream operations; a refresh may add network latency. Verification-gated write tools remain unavailable regardless of stored settings. An operation already dispatched before a setting was changed cannot be recalled.
+The settings cache has a maximum two-second TTL per process, with no stale-while-revalidate. The policy is rechecked at MCP boundaries and before upstream operations; a refresh may add network latency. Every registered tool is selectable by the administrator; unknown or missing tool grants deny access, including for writes. An operation already dispatched before a setting was changed cannot be recalled.
 
 Changing the server's tool configuration does not refresh ChatGPT's cached tool list. Administrators must reload the app's tool list in ChatGPT after changes. Server-side restrictions apply even to clients using cached tool names.
 
-During an upgrade that adds a form field, disable and re-enable the ExApp once if the field is not visible. The enable callback registers the current form schema, while the existing AppConfig values remain. An unregister/re-register cycle is not part of this upgrade procedure.
+The startup sync and enable callback idempotently register the current forms without overwriting AppConfig. After upgrading from the obsolete combined `tool_status` layout, administrators must explicitly reselect tool grants. The old map is ignored and retained for rollback; existing OAuth IDs and later individual selections persist. An unregister/re-register cycle is not part of this upgrade procedure. The native checkbox frontend submits integer 0/1 (Nextcloud server stable35, `apps/settings/src/components/DeclarativeSettings/DeclarativeSection.vue`); AppAPI converts the values to strings (`lib/Service/ExAppConfigService.php`). No custom Vue/JS frontend is required.
 
 ## Lifecycle
 

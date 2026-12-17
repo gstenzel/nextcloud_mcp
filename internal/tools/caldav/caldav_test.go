@@ -170,9 +170,13 @@ func TestCalDAVTaskReportFilters(t *testing.T) {
 func TestCalDAVEventCreateEscapesContent(t *testing.T) {
 	t.Parallel()
 	title := strings.Repeat("ü", 41) + "\r\nATTENDEE:mailto:no@example.org; note"
+	var stored string
 	s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
 		if req.Method == "PROPFIND" {
 			return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VEVENT"/>`)), nil
+		}
+		if req.Method == http.MethodGet && stored != "" {
+			return fixtureResponse(stored, `"v1"`, http.StatusOK), nil
 		}
 		if req.Method != http.MethodPut || req.Header.Get("If-None-Match") != "*" ||
 			req.Header.Get("If-Match") != "" || !strings.HasSuffix(req.Segments[len(req.Segments)-1], ".ics") {
@@ -188,7 +192,8 @@ func TestCalDAVEventCreateEscapesContent(t *testing.T) {
 				t.Fatalf("unfolded physical line too long: %d bytes", len(line))
 			}
 		}
-		return fixtureResponse("", `"v1"`, http.StatusCreated), nil
+		stored = string(req.Body)
+		return fixtureResponse("", "", http.StatusCreated), nil
 	})
 	item, err := eventCreate(t.Context(), s, EventCreate{
 		CalendarID: "work", Title: title, Start: "2026-12-12T10:00:00+01:00",
@@ -202,12 +207,14 @@ func TestCalDAVEventCreateEscapesContent(t *testing.T) {
 
 func TestCalDAVTaskUpdatePreservesAndClears(t *testing.T) {
 	t.Parallel()
+	stored := taskFixture
+	tag := `"v1"`
 	s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
 		switch req.Method {
 		case "PROPFIND":
 			return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VTODO"/>`)), nil
 		case http.MethodGet:
-			return fixtureResponse(taskFixture, `"v1"`, http.StatusOK), nil
+			return fixtureResponse(stored, tag, http.StatusOK), nil
 		case http.MethodPut:
 			if req.Header.Get("If-Match") != `"v1"` || req.Header.Get("If-None-Match") != "" {
 				t.Fatalf("unexpected conditional headers: %+v", req.Header)
@@ -217,21 +224,61 @@ func TestCalDAVTaskUpdatePreservesAndClears(t *testing.T) {
 				obj.main.prop("PRIORITY").value != "3" {
 				t.Fatalf("task update did not preserve unspecified fields: %v", err)
 			}
-			return fixtureResponse("", `"v2"`, http.StatusNoContent), nil
+			stored, tag = strings.Replace(string(req.Body), "SUMMARY:Task", "SUMMARY:Normalized task", 1), `"observed-v2"`
+			return fixtureResponse("", `"stale-response"`, http.StatusNoContent), nil
 		}
 		return nextcloud.Response{}, nextcloud.InvalidArgument
 	})
 	raw := json.RawMessage(`{"ref":{"calendar_id":"work","resource_id":"resource.ics"},
-		"expected_etag":"\"v1\"","patch":{"description":null,"status":"COMPLETED"},
-		"human_has_given_approval":true}`)
+		"expected_etag":"\"v1\"","patch":{"description":null,"status":"COMPLETED"}}`)
 	var in TaskUpdate
 	if err := json.Unmarshal(raw, &in); err != nil {
 		t.Fatal(err)
 	}
 	updated, err := taskUpdate(t.Context(), s, in)
 	if err != nil || updated.Status != "COMPLETED" || updated.CompletedAt == "" ||
-		updated.PercentComplete == nil || *updated.PercentComplete != 100 || updated.Description != "" {
+		updated.PercentComplete == nil || *updated.PercentComplete != 100 || updated.Description != "" || updated.Title != "Normalized task" || updated.ETag != `"observed-v2"` {
 		t.Fatalf("unexpected updated task: %+v, %v", updated, err)
+	}
+}
+
+func TestCalDAVReadBackFailureDoesNotRetrySuccessfulWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, body, tag string
+		err             error
+	}{
+		{name: "unavailable", err: nextcloud.Unavailable},
+		{name: "different UID", body: taskWithUID("other", ""), tag: `"new"`},
+		{name: "weak ETag", body: taskFixture, tag: `W/"new"`},
+		{name: "missing ETag", body: taskFixture},
+		{name: "malformed body", body: "not iCalendar", tag: `"new"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writes := 0
+			s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
+				switch req.Method {
+				case "PROPFIND":
+					return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VTODO"/>`)), nil
+				case http.MethodGet:
+					if writes == 0 {
+						return fixtureResponse(taskFixture, `"v1"`, http.StatusOK), nil
+					}
+					return fixtureResponse(tc.body, tc.tag, http.StatusOK), tc.err
+				case http.MethodPut:
+					writes++
+					if req.Header.Get("If-Match") != `"v1"` {
+						t.Fatal("missing write precondition")
+					}
+					return fixtureResponse("", `"unverified-response"`, http.StatusNoContent), nil
+				}
+				return nextcloud.Response{}, nextcloud.InvalidArgument
+			})
+			out, err := taskComplete(t.Context(), s, Change{Ref: testRef, ExpectedETag: `"v1"`})
+			if err != nil || writes != 1 || out.Status != "COMPLETED" || out.UID != "test-task" || out.ETag != "" {
+				t.Fatalf("successful write fallback = %+v, %v; writes = %d", out, err, writes)
+			}
+		})
 	}
 }
 
@@ -239,27 +286,22 @@ func TestCalDAVMutationRejectsUnsafeObject(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name, body, tag string
-		confirm         bool
 		want            error
 	}{
-		{name: "wrong type", body: eventFixture, tag: `"v1"`, confirm: true, want: nextcloud.Unsupported},
-		{name: "stale ETag", body: taskFixture, tag: `"v2"`, confirm: true, want: nextcloud.Conflict},
-		{name: "absent confirmation", body: taskFixture, tag: `"v1"`, want: nextcloud.InvalidArgument},
+		{name: "wrong type", body: eventFixture, tag: `"v1"`, want: nextcloud.Unsupported},
+		{name: "stale ETag", body: taskFixture, tag: `"v2"`, want: nextcloud.Conflict},
 		{
-			name: "recurring task", tag: `"v1"`, confirm: true, want: nextcloud.Unsupported,
+			name: "recurring task", tag: `"v1"`, want: nextcloud.Unsupported,
 			body: strings.Replace(taskFixture, "END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO", 1),
 		},
 		{
-			name: "scheduling task", tag: `"v1"`, confirm: true, want: nextcloud.Unsupported,
+			name: "scheduling task", tag: `"v1"`, want: nextcloud.Unsupported,
 			body: strings.Replace(taskFixture, "END:VTODO", "ATTENDEE:mailto:no@example.org\r\nEND:VTODO", 1),
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
-				if !tc.confirm {
-					t.Fatal("sent a request without confirmation")
-				}
 				switch req.Method {
 				case "PROPFIND":
 					return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VTODO"/>`)), nil
@@ -271,7 +313,7 @@ func TestCalDAVMutationRejectsUnsafeObject(t *testing.T) {
 				}
 			})
 			_, err := deleteObject(t.Context(), s, Change{
-				Ref: testRef, ExpectedETag: `"v1"`, HumanHasGivenApproval: tc.confirm,
+				Ref: testRef, ExpectedETag: `"v1"`,
 			}, taskKind)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("error = %v, want %v", err, tc.want)
@@ -283,15 +325,55 @@ func TestCalDAVMutationRejectsUnsafeObject(t *testing.T) {
 func TestCalDAVToolCatalog(t *testing.T) {
 	t.Parallel()
 	defs := Definitions()
-	if len(defs) != 13 {
-		t.Fatalf("found %d definitions, want 13", len(defs))
+	if len(defs) != 23 {
+		t.Fatalf("found %d definitions, want 23", len(defs))
 	}
 	for _, def := range defs {
-		if def.InputSchema == nil || def.OutputSchema == nil || def.NeedsWriteVerification == def.ReadOnly {
+		if def.InputSchema == nil || def.OutputSchema == nil {
 			t.Fatalf("unexpected policy or schema for %s", def.Name)
 		}
 		if _, err := def.InputSchema.Resolve(nil); err != nil {
 			t.Fatalf("invalid input schema for %s: %v", def.Name, err)
+		}
+		if _, exists := def.InputSchema.Properties["human_has_given_approval"]; exists {
+			t.Fatalf("model self-attestation is not an authorization boundary: %s", def.Name)
+		}
+		if def.ReadOnly && !def.Idempotent {
+			t.Fatalf("read-only definition lacks idempotence: %s", def.Name)
+		}
+	}
+}
+
+func TestCalDAVTaskSchemasAllowExplicitClearing(t *testing.T) {
+	t.Parallel()
+	defs := Definitions()
+	for _, tc := range []struct {
+		name, raw string
+		valid     bool
+	}{
+		{"tasks_set_parent", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","parent":null}`, true},
+		{"tasks_set_parent", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\""}`, false},
+		{"tasks_update", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","patch":{"tags":null,"location":null,"url":null,"due":null}}`, true},
+		{"tasks_update", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","patch":{"tags":["one","two"],"percent_complete":10}}`, true},
+		{"tasks_update", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","patch":{"status":"all"}}`, false},
+		{"tasks_update", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","patch":{"action":"delete"}}`, false},
+		{"tasks_update", `{"ref":{"calendar_id":"work","resource_id":"task.ics"},"expected_etag":"\"v1\"","patch":{"title":"new"},"human_has_given_approval":true}`, false},
+	} {
+		for _, def := range defs {
+			if def.Name != tc.name {
+				continue
+			}
+			schema, err := def.InputSchema.Resolve(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var input any
+			if err := json.Unmarshal([]byte(tc.raw), &input); err != nil {
+				t.Fatal(err)
+			}
+			if err := schema.Validate(input); (err == nil) != tc.valid {
+				t.Fatalf("%s valid=%v: %s: %v", tc.name, tc.valid, tc.raw, err)
+			}
 		}
 	}
 }
@@ -329,7 +411,7 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 			call: func(ctx context.Context, s *nextcloud.Session) (any, error) {
 				title := "Updated event"
 				return eventUpdate(ctx, s, EventUpdate{
-					Ref: testRef, ExpectedETag: `"v1"`, HumanHasGivenApproval: true, Patch: EventPatch{Title: &title},
+					Ref: testRef, ExpectedETag: `"v1"`, Patch: EventPatch{Title: &title},
 				})
 			},
 			check: func(t *testing.T, req nextcloud.Request) {
@@ -343,7 +425,7 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 			name: "delete event", kind: eventKind, before: eventFixture, method: http.MethodDelete,
 			call: func(ctx context.Context, s *nextcloud.Session) (any, error) {
 				return deleteObject(ctx, s, Change{
-					Ref: testRef, ExpectedETag: `"v1"`, HumanHasGivenApproval: true,
+					Ref: testRef, ExpectedETag: `"v1"`,
 				}, eventKind)
 			},
 		},
@@ -371,7 +453,7 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 			name: "complete task", kind: taskKind, before: taskFixture, method: http.MethodPut,
 			call: func(ctx context.Context, s *nextcloud.Session) (any, error) {
 				return taskComplete(ctx, s, Change{
-					Ref: testRef, ExpectedETag: `"v1"`, HumanHasGivenApproval: true,
+					Ref: testRef, ExpectedETag: `"v1"`,
 				})
 			},
 			check: func(t *testing.T, req nextcloud.Request) {
@@ -385,13 +467,15 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 			name: "delete task", kind: taskKind, before: taskFixture, method: http.MethodDelete,
 			call: func(ctx context.Context, s *nextcloud.Session) (any, error) {
 				return deleteObject(ctx, s, Change{
-					Ref: testRef, ExpectedETag: `"v1"`, HumanHasGivenApproval: true,
+					Ref: testRef, ExpectedETag: `"v1"`,
 				}, taskKind)
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var methods []string
+			var stored string
+			var writtenPath []string
 			s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
 				methods = append(methods, req.Method)
 				switch req.Method {
@@ -399,6 +483,12 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 					return multistatusFixture(collectionFixture(calFixtureRoot+"work/",
 						fmt.Sprintf(`<c:comp name="%s"/>`, tc.kind))), nil
 				case http.MethodGet:
+					if stored != "" {
+						if !slices.Equal(req.Segments, writtenPath) {
+							t.Fatalf("read-back requested unexpected resource: %v", req.Segments)
+						}
+						return fixtureResponse(stored, `"v2"`, http.StatusOK), nil
+					}
 					if !slices.Equal(req.Segments, []string{"remote.php", "dav", "calendars", "alice", "work", "resource.ics"}) {
 						t.Fatalf("GET requested unexpected resource: %v", req.Segments)
 					}
@@ -416,6 +506,9 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 					if tc.check != nil {
 						tc.check(t, req)
 					}
+					if req.Method == http.MethodPut {
+						stored, writtenPath = string(req.Body), slices.Clone(req.Segments)
+					}
 					return fixtureResponse("", `"v2"`, status), nil
 				}
 				return nextcloud.Response{}, nextcloud.InvalidArgument
@@ -428,8 +521,92 @@ func TestCalDAVSuccessfulSingleResourceOperations(t *testing.T) {
 				want = append(want, http.MethodGet)
 			}
 			want = append(want, tc.method)
+			if tc.method == http.MethodPut {
+				want = append(want, "PROPFIND", http.MethodGet)
+			}
 			if !slices.Equal(methods, want) {
 				t.Fatalf("methods = %v, want %v", methods, want)
+			}
+		})
+	}
+}
+
+func TestTaskListSeparatesLimitAndSkippedRows(t *testing.T) {
+	t.Parallel()
+	matching := taskWithUID("match", "RELATED-TO:parent\r\n")
+	matching = strings.Replace(matching, "SUMMARY:Task", "SUMMARY:TESTING- match", 1)
+	other := strings.Replace(taskFixture, "DUE:20261212T120000Z", "DUE:invalid", 1)
+	invalidMatch := strings.Replace(matching, "DUE:20261212T120000Z", "DUE:invalid", 1)
+	one, two := 1, 2
+	for _, tc := range []struct {
+		name      string
+		rows      []string
+		limit     *int
+		wantItems int
+		skipped   int
+		truncated bool
+	}{
+		{
+			name: "unrelated unsupported task is filtered before projection",
+			rows: []string{
+				objectFixture(calFixtureRoot+"work/other.ics", other),
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+			},
+			limit: &one, wantItems: 1,
+		},
+		{
+			name: "exact result limit and duplicate do not truncate",
+			rows: []string{
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+			},
+			limit: &one, wantItems: 1,
+		},
+		{
+			name: "additional matching task exceeds limit",
+			rows: []string{
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+				objectFixture(calFixtureRoot+"work/b.ics", strings.Replace(matching, "UID:match", "UID:second", 1)),
+			},
+			limit: &one, wantItems: 1, truncated: true,
+		},
+		{
+			name: "invalid matching and unparseable rows signal incomplete but not truncated",
+			rows: []string{
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+				objectFixture(calFixtureRoot+"work/b.ics", invalidMatch),
+				objectFixture(calFixtureRoot+"work/c.ics", "invalid calendar data"),
+			},
+			limit: &two, wantItems: 1, skipped: 2,
+		},
+		{
+			name: "result limit and skipped rows are independent",
+			rows: []string{
+				objectFixture(calFixtureRoot+"work/a.ics", matching),
+				objectFixture(calFixtureRoot+"work/b.ics", strings.Replace(matching, "UID:match", "UID:second", 1)),
+				objectFixture(calFixtureRoot+"work/c.ics", "invalid calendar data"),
+			},
+			limit: &one, wantItems: 1, skipped: 1, truncated: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fakeSession(func(_ context.Context, req nextcloud.Request) (nextcloud.Response, error) {
+				switch req.Method {
+				case "PROPFIND":
+					return multistatusFixture(collectionFixture(calFixtureRoot+"work/", `<c:comp name="VTODO"/>`)), nil
+				case "REPORT":
+					return multistatusFixture(tc.rows...), nil
+				default:
+					t.Fatalf("unexpected request: %s", req.Method)
+					return nextcloud.Response{}, nextcloud.InvalidArgument
+				}
+			})
+			out, err := taskList(t.Context(), s, TaskList{
+				CalendarID: "work", Query: "testing-", ParentUID: "parent", Limit: tc.limit,
+			})
+			if err != nil || len(out.Items) != tc.wantItems || out.Truncated != tc.truncated ||
+				out.SkippedRows != tc.skipped || out.Incomplete != (tc.truncated || tc.skipped > 0) {
+				t.Fatalf("task list = %+v, %v", out, err)
 			}
 		})
 	}

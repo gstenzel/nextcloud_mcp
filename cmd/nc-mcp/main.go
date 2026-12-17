@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gstenzel/nextcloud_mcp/appinfo"
 	"github.com/gstenzel/nextcloud_mcp/internal/app"
 	"github.com/gstenzel/nextcloud_mcp/internal/observability"
 )
@@ -50,7 +51,7 @@ func run(logger *slog.Logger) (err error) {
 		transportMode = "harp"
 	}
 	logger.Info("starting nc-mcp", "app_id", cfg.AppAPI.AppID,
-		"version", cfg.AppAPI.AppVersion, "transport", transportMode,
+		"version", appinfo.Version(), "appapi_version", cfg.AppAPI.AppVersion, "transport", transportMode,
 		"listen_addr", cfg.ListenAddr)
 
 	// Not ctx: in-flight requests should finish during graceful shutdown.
@@ -82,6 +83,16 @@ func run(logger *slog.Logger) (err error) {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(listener) }()
 	logger.Info("listening", "network", listener.Addr().Network(), "addr", listener.Addr().String())
+
+	// Kubernetes/Argo image upgrades do not necessarily trigger /enabled.
+	// Keep heartbeat available while Nextcloud may still be starting.
+	syncCtx, cancelSync := context.WithCancel(ctx)
+	syncDone := make(chan struct{})
+	go func() {
+		defer close(syncDone)
+		service.SyncSettings(syncCtx)
+	}()
+	defer func() { cancelSync(); <-syncDone }()
 
 	select {
 	case err := <-serveErr:

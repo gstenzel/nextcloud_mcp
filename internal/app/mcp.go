@@ -14,6 +14,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/gstenzel/nextcloud_mcp/appinfo"
 	"github.com/gstenzel/nextcloud_mcp/internal/identity"
 	"github.com/gstenzel/nextcloud_mcp/internal/nextcloud"
 	"github.com/gstenzel/nextcloud_mcp/internal/observability"
@@ -77,8 +78,8 @@ func (r *mcpRuntime) getServer(_ *http.Request) *mcp.Server {
 		r.policy.gate.Load().enabled && r.policy.now().Before(current.expires) {
 		return r.server
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: "nc-mcp", Title: "MCP Server", Version: "0.2.0"}, &mcp.ServerOptions{
-		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+	server := mcp.NewServer(&mcp.Implementation{Name: "nc-mcp", Title: "MCP Server", Version: appinfo.Version()}, &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}, Prompts: &mcp.PromptCapabilities{}},
 	})
 	server.AddReceivingMiddleware(r.logMethods)
 	for _, item := range r.tools {
@@ -98,19 +99,42 @@ func (r *mcpRuntime) getServer(_ *http.Request) *mcp.Server {
 			return r.call(ctx, item, req.Params.Arguments), nil
 		})
 	}
+	for _, definition := range workflowPrompts() {
+		available := true
+		for _, name := range definition.tools {
+			available = available && r.policy.allowed(current, name)
+		}
+		if !available {
+			continue
+		}
+		server.AddPrompt(definition.prompt, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+			return r.prompt(ctx, definition, req.Params.Arguments)
+		})
+	}
 	r.state, r.server = current, server
 	return server
 }
 
 func (r *mcpRuntime) call(ctx context.Context, item compiledTool, raw json.RawMessage) (result *mcp.CallToolResult) {
+	principal, ok := ctx.Value(principalKey{}).(identity.Principal)
+	return r.callAs(ctx, item, raw, principal, func(ctx context.Context) error {
+		if !ok || principal.Account == "" || principal.ClientID == "" {
+			return nextcloud.Forbidden
+		}
+		return r.policy.require(ctx, item.definition.Name, principal.ClientID)
+	})
+}
+
+// callAs shares the complete tool pipeline with the private integration runner.
+// The production caller always supplies the OAuth client policy above.
+func (r *mcpRuntime) callAs(ctx context.Context, item compiledTool, raw json.RawMessage, principal identity.Principal, authorize func(context.Context) error) (result *mcp.CallToolResult) {
 	started := time.Now()
 	def := item.definition
-	principal, ok := ctx.Value(principalKey{}).(identity.Principal)
 	code := nextcloud.Forbidden
 	var status atomic.Int32
-	allowed := ok && principal.Account != "" && principal.ClientID != ""
+	allowed := principal.Account != ""
 	if allowed {
-		if err := r.policy.require(ctx, def.Name, principal.ClientID); err != nil {
+		if err := authorize(ctx); err != nil {
 			code = nextcloud.ErrorCode(err)
 			allowed = false
 		}
@@ -135,7 +159,7 @@ func (r *mcpRuntime) call(ctx context.Context, item compiledTool, raw json.RawMe
 	var arguments map[string]any
 	if err := jsonv2.Unmarshal(raw, &arguments); err != nil || arguments == nil || item.input.Validate(arguments) != nil {
 		code = nextcloud.InvalidArgument
-		return toolError(code)
+		return toolError(code, "Arguments do not match the tool's input schema; check required fields, types and allowed values.")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
@@ -149,7 +173,7 @@ func (r *mcpRuntime) call(ctx context.Context, item compiledTool, raw json.RawMe
 		UserID:  principal.Account,
 		BaseURL: r.base,
 		Request: func(ctx context.Context, req nextcloud.Request) (nextcloud.Response, error) {
-			if err := r.policy.require(ctx, def.Name, principal.ClientID); err != nil {
+			if err := authorize(ctx); err != nil {
 				return nextcloud.Response{}, err
 			}
 			once.Do(func() {
@@ -166,7 +190,7 @@ func (r *mcpRuntime) call(ctx context.Context, item compiledTool, raw json.RawMe
 	out, err := def.Handle(ctx, session, raw)
 	if err != nil {
 		code = nextcloud.ErrorCode(err)
-		return toolError(code)
+		return toolError(code, nextcloud.ClientMessage(err))
 	}
 	data, err := json.Marshal(out)
 	if err != nil {
@@ -216,7 +240,7 @@ func (r *mcpRuntime) logMethods(next mcp.MethodHandler) mcp.MethodHandler {
 			// Method names are also untrusted input. Report only known protocol
 			// operations; never serialize request parameters, results, or errors.
 			switch method {
-			case "initialize", "notifications/initialized", "ping", "tools/list", "tools/call":
+			case "initialize", "notifications/initialized", "ping", "tools/list", "tools/call", "prompts/list", "prompts/get":
 			default:
 				method = "other"
 			}
@@ -234,9 +258,37 @@ func (r *mcpRuntime) logMethods(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
-func toolError(code nextcloud.Error) *mcp.CallToolResult {
+func toolError(code nextcloud.Error, detail ...string) *mcp.CallToolResult {
+	// Preserve the stable code as the prefix. Only explicitly safe domain
+	// diagnostics or static fallback messages may reach the caller.
+	message := ""
+	if len(detail) > 0 {
+		message = detail[0]
+	}
+	if message == "" {
+		switch code {
+		case nextcloud.InvalidArgument:
+			message = "The supplied arguments are invalid for this operation. Check the tool schema and field constraints."
+		case nextcloud.NotFound:
+			message = "The requested resource was not found or is not accessible."
+		case nextcloud.Forbidden:
+			message = "This operation is not permitted for the current account or client."
+		case nextcloud.Conflict:
+			message = "The resource changed or conflicts with the requested operation. Read its current state before retrying."
+		case nextcloud.RateLimited:
+			message = "The request was rate limited. Try again later."
+		case nextcloud.ReconnectRequired:
+			message = "Reconnect the Nextcloud account before retrying."
+		case nextcloud.Unsupported:
+			message = "The resource or requested operation is not supported."
+		case nextcloud.SizeLimit:
+			message = "The request or result exceeds a supported size limit."
+		default:
+			message = "The operation could not be completed. Retry only after checking whether a write already took effect."
+		}
+	}
 	return &mcp.CallToolResult{
 		IsError: true,
-		Content: []mcp.Content{&mcp.TextContent{Text: code.Error()}},
+		Content: []mcp.Content{&mcp.TextContent{Text: code.Error() + ": " + message}},
 	}
 }

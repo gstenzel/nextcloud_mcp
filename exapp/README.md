@@ -124,7 +124,7 @@ occ app_api:app:list
 
 The CLI takes a JSON **string**, not a JSON file path. For this administrative command the expanded argument therefore briefly contains the shared secret; use a trusted administration context and do not log the expanded command. AppAPI also accepts a local absolute XML path with `--info-xml` for the manifest-based path.
 
-The process must already be reachable before `--wait-finish`. If `nc_mcp` is registered, follow the [upgrade steps](../README.md#upgrading-an-existing-exapp-deployment) rather than unregistering it. An HTTP 404 for optional `/init` is intentional: this app has no long-running initialization job. The authenticated `/enabled` callback registers its settings form and, where supported, setup checks for Nextcloud administration Overview. OIDC provider availability is not a prerequisite for that callback.
+The process must already be reachable before `--wait-finish`. If `nc_mcp` is registered, follow the [upgrade steps](../README.md#upgrading-an-existing-exapp-deployment) rather than unregistering it. An HTTP 404 for optional `/init` is intentional: this app has no long-running initialization job. The authenticated `/enabled` callback registers its settings forms and, where supported, setup checks for Nextcloud administration Overview. OIDC provider availability is not a prerequisite for that callback.
 
 The MCP and metadata routes are **PUBLIC** in the AppAPI manifest. This avoids requiring a PHP browser session. Go still validates the AppAPI envelope and, for MCP, the client's resource access JWT. Calling the container directly without the AppAPI envelope does not exercise the public OAuth path.
 
@@ -134,7 +134,7 @@ Sources: [ExApp lifecycle](https://docs.nextcloud.com/server/stable/developer_ma
 
 As a Nextcloud administrator, open **`/settings/admin/declarative_settings` → MCP Server**. Include your installation's subdirectory prefix if necessary; without URL rewriting use `/index.php/settings/admin/declarative_settings`.
 
-The form description shows the canonical MCP URL and setup guidance. If OAuth is not ready, review the app's setup warnings in Nextcloud administration Overview on supported AppAPI versions. The setup-check callback is authenticated and is not a public manifest route.
+The General form description shows the build version, available-tool count, canonical MCP URL and setup guidance. Native switches are grouped by domain; read-only operations appear before writes, with destructive operations labeled. If OAuth is not ready, review the app's setup warnings in Nextcloud administration Overview on supported AppAPI versions. The setup-check callback is authenticated and is not a public manifest route.
 
 In **Allowed OAuth client IDs**, enter the diagnostic client's exact ID. For more than one client, use a comma-separated list such as `diagnostic-client-id, chatgpt-client-id`. These are IDs, not client secrets. An empty field denies all clients. This field is stored as AppConfig key `oidc_client_ids` and has no environment-variable fallback.
 
@@ -147,9 +147,9 @@ All tools start disabled. For the first test, enable the following read tools wh
 - `tasks_list_lists`
 - `collectives_list` if Collectives is installed and the user has access
 
-Each process caches client and tool settings for up to two seconds and rechecks them before requests and upstream operations; an expired cache requires a fresh settings fetch. Missing/new tools remain disabled. Tools awaiting write verification do not appear in the form and remain blocked independently of a stored value. An unavailable or malformed settings source fails closed after the bounded cache lifetime.
+Each process caches client and tool settings for up to two seconds and rechecks them before requests and upstream operations; an expired cache requires a fresh settings fetch. Missing/new tools remain disabled. Every registered tool is independently selectable, including writes; no additional verification gate overrides administrator grants. The [API coverage matrix](../docs/api-coverage.md) distinguishes fixtures from live acceptance. An unavailable or malformed settings source fails closed after the bounded cache lifetime.
 
-If upgrading an existing deployment and the client-ID field is missing, disable and re-enable the ExApp once to register the new form. Its form ID is `tool_settings`; existing tool selections in `tool_status` are retained. Enter the IDs before trying OAuth/MCP again. See the [complete upgrade procedure](../README.md#upgrading-an-existing-exapp-deployment).
+When upgrading an already enabled deployment, startup refreshes the registered forms even without an enable callback. Reload the settings page and check the displayed build version and available-tool count. The general form retains ID `tool_settings` and key `oidc_client_ids`. On upgrade from the old combined list, manually re-enable the desired tools: the legacy `tool_status` value is ignored (not deleted) and every new per-tool key starts disabled. Subsequent upgrades retain the individual `tool_<tool_name>` settings. If registration fails, the process logs the error and retries every ten seconds; the normal disable/re-enable callback also registers the forms. See the [complete upgrade procedure](../README.md#upgrading-an-existing-exapp-deployment).
 
 After any tool change, **reload the tool list in ChatGPT's configuration for this app**. The server enforces the new policy even when the client's displayed list is stale.
 
@@ -271,4 +271,4 @@ The verifier accepts RS256 JWTs up to 16 KiB with exactly one matching resource 
 
 Local validation has no immediate per-user revocation signal. Grant revocation and user/group changes may not affect an already issued JWT until expiry; ExApp enabled state and the administrator's client/tool settings are checked separately. No introspection credential or token database is introduced.
 
-The AppAPI secret is a trusted application delegation credential. Go chooses the user only from a validated access JWT, not from caller-provided IDs or a forwarded browser identity. For current adapter limits, including unavailable PDF extraction and gated writes, see the [README](../README.md#compatibility-and-limitations). Record the actual versions and acceptance results for your deployment in your own operational notes; [repository verification notes](../docs/verification.md) describe the evidence available for this code.
+The AppAPI secret is a trusted application delegation credential. Go chooses the user only from a validated access JWT, not from caller-provided IDs or a forwarded browser identity. For current adapter limits, including unavailable PDF extraction, write preconditions and Mail draft/send semantics, see the [README](../README.md#compatibility-and-limitations). Record the actual versions and acceptance results for your deployment in your own operational notes; [repository verification notes](../docs/verification.md) describe the evidence available for this code.

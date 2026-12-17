@@ -33,7 +33,7 @@ func (f *fixturePolicy) State(context.Context) (bool, error) {
 	defer f.mu.Unlock()
 	return f.enabled, f.failure
 }
-func (f *fixturePolicy) AccessPolicy(context.Context) (appapi.Policy, error) {
+func (f *fixturePolicy) AccessPolicy(context.Context, []tool.Definition) (appapi.Policy, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
@@ -45,7 +45,7 @@ func TestPolicyExpirationOutageRecoveryAndRestart(t *testing.T) {
 	t.Parallel()
 	f := &fixturePolicy{enabled: true, clients: []string{"test-client"}, values: map[string]bool{"read": true, "unknown": true, "write": true}}
 	write := fixtureTool("write")
-	write.NeedsWriteVerification = true
+	write.ReadOnly = false
 	defs := []tool.Definition{fixtureTool("read"), fixtureTool("new_tool"), write}
 	p, err := newPolicy(f, defs)
 	if err != nil {
@@ -57,10 +57,10 @@ func TestPolicyExpirationOutageRecoveryAndRestart(t *testing.T) {
 	if err := p.refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if !p.allowed(p.state.Load(), "read") {
+	if !p.allowed(p.state.Load(), "read") || !p.allowed(p.state.Load(), "write") {
 		t.Fatal("admin grant not loaded")
 	}
-	for _, n := range []string{"unknown", "write", "new_tool"} {
+	for _, n := range []string{"unknown", "new_tool"} {
 		if p.allowed(p.state.Load(), n) {
 			t.Fatalf("unavailable tool %q enabled", n)
 		}
@@ -110,7 +110,7 @@ func TestPolicyExpirationOutageRecoveryAndRestart(t *testing.T) {
 type delayedPolicy struct{ started, release chan struct{} }
 
 func (d *delayedPolicy) State(context.Context) (bool, error) { return true, nil }
-func (d *delayedPolicy) AccessPolicy(ctx context.Context) (appapi.Policy, error) {
+func (d *delayedPolicy) AccessPolicy(ctx context.Context, _ []tool.Definition) (appapi.Policy, error) {
 	close(d.started)
 	select {
 	case <-d.release:

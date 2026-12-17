@@ -52,7 +52,7 @@ jobs:
 
       - name: Check formatting
         run: |
-          unformatted=$(gofmt -s -l cmd internal)
+          unformatted=$(gofmt -s -l appinfo cmd internal)
           if [ -n "$unformatted" ]; then
             printf '%s\n' "$unformatted"
             exit 1
